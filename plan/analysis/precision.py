@@ -4,7 +4,7 @@
       --key data/sample-test-key.tsv
 
 The TSV has four columns: path, sample, label, sentence. A label is one of
-the sixteen category names, or benign, or unsure. Rows of the development
+the seventeen category names, or benign, or unsure. Rows of the development
 sample are skipped: those pages were read to write the rules, so they cannot
 judge them.
 

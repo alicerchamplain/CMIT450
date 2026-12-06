@@ -15,7 +15,7 @@ from pathlib import Path
 
 # The files of this package that a page's score is worked out by. A change to
 # any of them can change a score, so their bytes are in the fingerprint
-SCORING_FILES = ("classify.py", "decode.py", "rules.py", "telegraph.py")
+SCORING_FILES = ("bip39.py", "classify.py", "decode.py", "rules.py", "telegraph.py")
 
 
 def scoring_code(package: Path) -> str:
@@ -44,10 +44,16 @@ CODE = scoring_code(Path(__file__).parent)
 
 from graphwatch.rules import (  # noqa: E402
     CHAIN_MIN_LINKS,
+    DOWNLOAD_BLOCK_MIN_PHRASES,
     EMPTY_BODY_CHARS,
     ENCODED_SHARE,
     FARM_MIN_HOSTS,
     FARM_MIN_LINKS,
+    FEED_FOOTER,
+    FEED_MAX_LINKS,
+    FEW_LINKS_CHARS_PER_LINK,
+    FEW_LINKS_MIN_CHARS,
+    FILE_INFO_PHRASES,
     HOP_MAX_BODY_CHARS,
     HOP_MAX_LINKS,
     LINK_LIST_MIN_LINKS,
@@ -58,6 +64,7 @@ from graphwatch.rules import (  # noqa: E402
     PRICE_LINK_MIN_REPEATS,
     PRICE_PATTERN,
     RULES,
+    SITE_LINKS_MIN,
     STUB_MIN_NUMERIC_VALUES,
     TELEGRAM_ONLY_MAX_BODY_CHARS,
     TELEGRAPH_HOP_PATTERN,
@@ -68,11 +75,15 @@ from graphwatch.rules import (  # noqa: E402
     body_of,
     category_scores,
     encoded_share,
+    file_info_phrases,
+    fold,
     goes_to_telegraph,
     is_account_sheet,
     is_listing,
+    is_misnamed_link,
     is_page_link,
     is_page_source,
+    is_site_link,
     is_telegram_link,
     is_telegraph_link,
     labels_for,
@@ -80,6 +91,7 @@ from graphwatch.rules import (  # noqa: E402
     numeric_query_values,
     opaque_encoding,
     primary_label,
+    recovery_phrase_words,
     score,
 )
 from graphwatch.telegraph import page_links  # noqa: E402
@@ -101,11 +113,18 @@ LINK_LIST_RULE = "link_list_body"
 STUB_RULE = "affiliate_stub"
 EMPTY_BODY_RULE = "empty_body"
 LONG_TEXT_RULE = "long_text_no_link"
+FEW_LINKS_RULE = "long_text_few_links"
+FEED_FOOTER_RULE = "feed_footer"
+SITE_LINKS_RULE = "copied_site_links"
+DOWNLOAD_BLOCK_RULE = "download_block"
+HANDLE_LINK_RULE = "handle_over_outside_link"
+RECOVERY_RULE = "recovery_phrase"
 
 # What a link that leads out of Telegraph holds, typed into the body or as an
 # href: a scheme, or the Telegram host written without one. A long text with
 # either is a page of links and not prose
-LINK_MARKERS = ("://", "t.me/")
+TELEGRAM_MARKER = "t.me/"
+LINK_MARKERS = ("://", TELEGRAM_MARKER)
 
 # A batch smaller than this is scored in the calling process: starting the
 # workers and passing the rows across costs more than it saves
@@ -207,15 +226,66 @@ def link_targets(content: str | list | None, text: str | None) -> list[str]:
     return targets
 
 
-def page_hrefs(nodes: list) -> tuple[list[str], int]:
-    """Where a page's links lead: every href, and how many sit in a list item
+def page_anchors(nodes: list) -> tuple[list[str], list[str], int]:
+    """Where a page's links lead and what each of them shows
 
     link_targets leaves out a repeat and a link the text shows, and takes a
     picture's src for a target. The rules that judge a page by where it
     leads need every link once per time it is there, and no picture. The
-    nodes are walked with a stack, so depth costs nothing, and whoever
+    nodes are walked once, with a stack, so depth costs nothing, and whoever
     posted the page chose the JSON: a node that is not a dict, attrs that
     are not a dict and an href that is not a string are passed over.
+
+    What a link shows is the text inside its node, the text of the tags in
+    it included. A piece of text belongs to the nearest link around it and
+    to no other, so a link inside a link has its own words and every piece
+    is put away once.
+
+    Args:
+        nodes (list): the page's nodes, from content_nodes
+
+    Returns:
+        tuple[list[str], list[str], int]: every href that is a string and
+            not empty, in page order, repeats kept; the text each of them
+            shows, in the same order, "" for a link with none; and how many
+            of the hrefs are inside an li
+    """
+    hrefs = []
+    pieces: list[list[str]] = []
+    in_list = 0
+    # A node, whether it is in a list item, and which link it is inside:
+    # that link's place in hrefs, or None
+    stack = [(node, False, None) for node in reversed(nodes)]
+    while stack:
+        node, listed, inside = stack.pop()
+        if isinstance(node, str):
+            if inside is not None:
+                pieces[inside].append(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        listed = listed or node.get("tag") == "li"
+        attrs = node.get("attrs")
+        if isinstance(attrs, dict):
+            href = attrs.get("href")
+            if isinstance(href, str) and href:
+                inside = len(hrefs)
+                hrefs.append(href)
+                pieces.append([])
+                if listed:
+                    in_list += 1
+        children = node.get("children")
+        if isinstance(children, list):
+            # Reversed, so the first child is the next one taken
+            stack.extend((child, listed, inside) for child in reversed(children))
+    return hrefs, ["".join(words) for words in pieces], in_list
+
+
+def page_hrefs(nodes: list) -> tuple[list[str], int]:
+    """Where a page's links lead: every href, and how many sit in a list item
+
+    The first and the last of what page_anchors gives, for a caller that
+    does not read what the links show.
 
     Args:
         nodes (list): the page's nodes, from content_nodes
@@ -224,25 +294,7 @@ def page_hrefs(nodes: list) -> tuple[list[str], int]:
         tuple[list[str], int]: every href that is a string and not empty, in
             page order, repeats kept; and how many of them are inside an li
     """
-    hrefs = []
-    in_list = 0
-    stack = [(node, False) for node in reversed(nodes)]
-    while stack:
-        node, listed = stack.pop()
-        if not isinstance(node, dict):
-            continue
-        listed = listed or node.get("tag") == "li"
-        attrs = node.get("attrs")
-        if isinstance(attrs, dict):
-            href = attrs.get("href")
-            if isinstance(href, str) and href:
-                hrefs.append(href)
-                if listed:
-                    in_list += 1
-        children = node.get("children")
-        if isinstance(children, list):
-            # Reversed, so the first child is the next one taken
-            stack.extend((child, listed) for child in reversed(children))
+    hrefs, _shown, in_list = page_anchors(nodes)
     return hrefs, in_list
 
 
@@ -250,7 +302,14 @@ def _links(count: int) -> str:
     return "1 link" if count == 1 else f"{count} links"
 
 
-def computed_rules(body: str, templated: str | None = None, hrefs=(), in_list: int = 0) -> dict[str, str]:
+def computed_rules(
+    body: str,
+    templated: str | None = None,
+    hrefs=(),
+    in_list: int = 0,
+    text: str | None = None,
+    shown=(),
+) -> dict[str, str]:
     """The computed rules that hold for one page, each with its evidence
 
     Everything it reads is handed to it; it never reads the database. The
@@ -261,10 +320,16 @@ def computed_rules(body: str, templated: str | None = None, hrefs=(), in_list: i
         body (str): the body text from body_of
         templated (str | None, optional): the page's body hash if that body is
             a template, else None. Defaults to None.
-        hrefs (optional): every href of the page from page_hrefs, repeats
+        hrefs (optional): every href of the page from page_anchors, repeats
             kept. Defaults to none.
         in_list (int, optional): how many of the hrefs sit in a list item,
-            from page_hrefs. Defaults to 0.
+            from page_anchors. Defaults to 0.
+        text (str | None, optional): snapshots.text, for the two rules that
+            look for fixed words in it: the phrases of download_block and the
+            line of feed_footer. Defaults to None, and neither holds.
+        shown (optional): the text each href shows, in the order of hrefs,
+            from page_anchors. Defaults to none, and no link is judged by
+            its words.
 
     Returns:
         dict[str, str]: rule name to evidence, for the rules that hold
@@ -326,6 +391,23 @@ def computed_rules(body: str, templated: str | None = None, hrefs=(), in_list: i
         if numbers >= STUB_MIN_NUMERIC_VALUES and not is_telegram_link(href) and not goes_to_telegraph(href):
             held[STUB_RULE] = f"{numbers} numeric values"
 
+    # The text, title and description included, folded once for the two
+    # rules that look for fixed words in it: the phrases of download_block
+    # here, and the line of feed_footer further down
+    folded = fold(text) if text else ""
+    phrases = file_info_phrases(folded)
+    if phrases >= DOWNLOAD_BLOCK_MIN_PHRASES:
+        held[DOWNLOAD_BLOCK_RULE] = f"{phrases} of {len(FILE_INFO_PHRASES)} phrases"
+    # What a link shows against where it leads: a name on Telegram for its
+    # words, and some other site behind them
+    misnamed = sum(1 for href, words in zip(hrefs, shown) if is_misnamed_link(href, words))
+    if misnamed:
+        held[HANDLE_LINK_RULE] = _links(misnamed)
+    # The evidence is how long the run is. No word of it is kept
+    in_phrase = recovery_phrase_words(body)
+    if in_phrase:
+        held[RECOVERY_RULE] = f"{in_phrase} words"
+
     if len(stripped) < EMPTY_BODY_CHARS:
         held[EMPTY_BODY_RULE] = f"{len(stripped)} characters"
     # A picture's src is not among the hrefs, and a relative link to another
@@ -334,16 +416,45 @@ def computed_rules(body: str, templated: str | None = None, hrefs=(), in_list: i
     has_link = any(marker in body for marker in LINK_MARKERS) or any(
         marker in href for href in hrefs for marker in LINK_MARKERS
     )
-    if (
+    site_links = sum(1 for href in hrefs if is_site_link(href))
+    copied = site_links >= SITE_LINKS_MIN
+    # What both rules about long text refuse: an encoded body, a listing,
+    # page source, a sheet of accounts and a page of links to other pages,
+    # whether they are written as a path or with the host (to_pages counts
+    # the paths only). Worked out only for a body long enough for one of them
+    long_text = (
         len(body) > LONG_TEXT_CHARS
-        and not has_link
-        and to_pages <= LONG_TEXT_MAX_PAGE_LINKS
+        and sum(1 for href in hrefs if is_telegraph_link(href)) <= LONG_TEXT_MAX_PAGE_LINKS
         and encoded_share(body) < ENCODED_SHARE
         and not is_listing(body)
         and not is_page_source(body)
         and not is_account_sheet(body)
-    ):
+    )
+    # A page of dead site links is an article, not prose
+    if long_text and not has_link and not copied:
         held[LONG_TEXT_RULE] = f"{len(body):,} characters"
+    # long_text has asked for more than LONG_TEXT_CHARS already, and an
+    # article starts no lower. With no marker anywhere there is no link to
+    # count, so has_link saves the search
+    if long_text and has_link and len(body) > FEW_LINKS_MIN_CHARS:
+        # Every link out once, behind a word or typed into the body. The full
+        # stop or the bracket a sentence puts behind a typed address is not
+        # part of it, so it is taken off both before they are compared
+        links = {href.rstrip(URL_TRAILING) for href in hrefs if any(marker in href for marker in LINK_MARKERS)}
+        links.update(url.rstrip(URL_TRAILING) for url in URL_TOKEN_PATTERN.findall(body))
+        if links and len(body) >= FEW_LINKS_CHARS_PER_LINK * len(links):
+            # A link to Telegram, in either place, makes the page an advert's
+            # shape. The host decides for a link, and t.me/ typed with no
+            # scheme is not found as an address, so the body is asked for it
+            to_telegram = TELEGRAM_MARKER in body or any(
+                TELEGRAM_MARKER in link or is_telegram_link(link) for link in links
+            )
+            if not to_telegram:
+                held[FEW_LINKS_RULE] = f"{len(body):,} characters, {_links(len(links))}"
+    if FEED_FOOTER in folded and len(outward) <= FEED_MAX_LINKS:
+        held[FEED_FOOTER_RULE] = _links(len(outward))
+    if copied:
+        held[SITE_LINKS_RULE] = _links(site_links)
     return held
 
 
@@ -434,9 +545,10 @@ def score_snapshot(item: tuple, templated: frozenset[str], threshold: int) -> tu
     nodes = content_nodes(content)
     # The addresses behind the page's links, which its text does not show
     links = link_targets(nodes, text)
-    # and every link as it stands, for the rules about where the page leads
-    hrefs, in_list = page_hrefs(nodes)
-    computed = computed_rules(body, digest if digest in templated else None, hrefs, in_list)
+    # and every link as it stands, with what it shows, for the rules about
+    # where the page leads
+    hrefs, shown, in_list = page_anchors(nodes)
+    computed = computed_rules(body, digest if digest in templated else None, hrefs, in_list, text, shown)
     hits = classify_page(title, description, text, computed, links=links)
     # The resolver verdict, as before the categories existed
     total = score(hits)

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from graphwatch.bip39 import ENGLISH
 from graphwatch.rules import (
     ARCHIVE_EXTENSIONS,
     AUTOLOGIN_WORDS,
@@ -48,6 +49,7 @@ from graphwatch.rules import (
     decodes_to_pointer,
     decodes_to_printable,
     encoded_share,
+    file_info_phrases,
     goes_to_telegraph,
     has_public_ip,
     has_token_in_path,
@@ -60,6 +62,7 @@ from graphwatch.rules import (
     is_page_source,
     is_pointer,
     is_public_ip,
+    is_site_link,
     is_spoof,
     is_telegram_link,
     is_telegraph_link,
@@ -68,9 +71,11 @@ from graphwatch.rules import (
     numeric_query_values,
     opaque_encoding,
     primary_label,
+    recovery_phrase_words,
     render_categories,
     render_table,
     score,
+    telegram_name,
 )
 from graphwatch.telegraph import page_text
 
@@ -1010,6 +1015,14 @@ GATE_CORPUS = [
     '"token": "eyJmYWtl", "access_token": "none", "access_token" = "eyJmYWtl"',
     "Thing $ 10.999, $ 10, $10.9\n" * 10,
     "паспорт нужен, дата рождения не указана, дата рождения: 1990",
+    # The pattern rule of the second round (6 December): its gate is in the
+    # value its look-ahead asks for, not in the field name it matches
+    "E-MAIL: SOMEONE@EXAMPLE.COM, Email someone@example.com, П\u1c82чта: someone@example.com, ЕМЕЙЛ - someone@example.com, мыл\u1c82 someone@example.com",
+    "email: none given, write @some_handle; e-mail:       someone@example.com; email: someone@localhost",
+    # The three card labels (6 December), in other letters and beside what
+    # they turn away with their gate open
+    "ПАРОЛЬ ОТ PſN АККАУНТА: x, Пар\u1c82ль от psn аккаунта = x, КОД AUTHENTİFİCATOR: x, Код Authenticator=x, РЕЗЕРВНЫЕ К\u1c82ДЫ: x, y",
+    'the "Пароль от PSN аккаунта". Код Authentificator нужен, Authentificator: x, Резервные коды нужны, резервные копии: x',
     # The rules whose gate comes from their check: one link to a page, so
     # that no other link's string opens the gate for it
     *(
@@ -1366,6 +1379,25 @@ LONG_RUNS = {
     "birth date fields": "дата рождения ...... " * 2800,
     "birth date fields and a digit": "дата рождения 1" * 4000,
     "drainer words": "wallet connect airdrop " * 2600,
+    # --- for the rules of the second round (6 December): the email field
+    # pattern started as often as 60,000 characters allow and never finished,
+    # and what the new checks read ---
+    "card labels": "пароль от psn аккаунта код authentificator резервные коды " * 1000,
+    "card labels and three spaces": "резервные коды   " * 3500,
+    "email fields": "email " * 10000,
+    "email fields and dots": "e-mail......" * 5000,
+    "email fields and names with no at sign": ("email " + "a" * 64 + " ") * 850,
+    "email fields at a host with no dot": ("email a@" + "b" * 63 + " ") * 830,
+    "email fields at one long host": "email a@" + "b-" * 30000,
+    "list words": " ".join(ENGLISH[n % 2048] for n in range(10000)),
+    "list words out of their order": " ".join(ENGLISH[n * 1223 % 2048] for n in range(10000)),
+    "email fields and 64 dots": ("email " + "." * 64 + " ") * 850,
+    "a Telegram address and slashes": "t.me/" + "/" * 60000,
+    "one list word": "abandon " * 7500,
+    "runs of eleven list words": (" ".join(ENGLISH[:11]) + " x ") * 830,
+    "a handle": "@" + "a" * 60000,
+    "handles and spaces": "@a " * 20000,
+    "file information phrases": "скачано раз " * 5000,
 }
 
 # The checks the computed rules make on one link or on one body. They are not
@@ -1383,6 +1415,10 @@ LINK_AND_BODY_CHECKS = (
     is_page_source,
     is_account_sheet,
     opaque_encoding,
+    is_site_link,
+    telegram_name,
+    recovery_phrase_words,
+    file_info_phrases,
 )
 
 
