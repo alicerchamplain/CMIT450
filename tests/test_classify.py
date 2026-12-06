@@ -6,12 +6,14 @@ database, held_out = 0). Nothing here reads a held-out page from known.txt.
 """
 
 import ast
+import base64
 import hashlib
 import json
 import shutil
 import sys
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,8 +25,11 @@ from graphwatch.classify import (
     body_of,
     classify_page,
     computed_rules,
+    content_nodes,
     fingerprint,
     link_targets,
+    page_hrefs,
+    score_snapshot,
     scoring_code,
     templated_hashes,
 )
@@ -251,19 +256,270 @@ def test_computed_hits_are_sorted_into_table_order():
 # --------------------------------------------------------------------------
 
 
+PAGE_LINK = "/Some-Title-10-12"
+CHANNEL = "https://t.me/somenews"
+STUB_LINK = "https://track.example.com/?a=12&c=34&o=56"
+SHOP_LINK = "https://shop.example.com/?tag=someone-20"
+FIVE_PRICES = "\n".join(f"Thing number {n} $1{n}.99" for n in range(5))
+SENTENCE = "nothing of interest in this sentence at all. "
+# Bytes that are not text, the same on every run
+OPAQUE_BYTES = bytes((n * 197 + 13) % 256 for n in range(600))
+OPAQUE = base64.b64encode(OPAQUE_BYTES[:72]).decode("ascii")
+
+
+def sites(count: int, hosts: int) -> list[str]:
+    """Different made-up links, spread over a number of sites."""
+    return [f"https://site{n % hosts}.example.com/page/{n}" for n in range(count)]
+
+
+def prose(body: str) -> dict[str, str]:
+    return {"long_text_no_link": f"{len(body):,} characters"}
+
+
+def padded_to_share(urls: list[str], percent: int) -> str:
+    """A body of these URLs, one to a line, then as many other characters as
+    leave the URLs at that share of it and not one more."""
+    shown = "\n".join(urls) + "\n"
+    in_urls = sum(len(url) for url in urls)
+    return shown + "x" * (in_urls * 100 // percent - len(shown))
+
+
+LISTING_LINE = "203.0.113.7 port 8080 open"
+LONG_LINE = "a line of a listing that runs past thirty characters"
+TWENTY_URLS = sites(20, 2)
+# Long texts that are one step short of what a guard of long_text_no_link refuses
+RUN_UNDER_HALF = "word " * 100 + "A" * 499
+RUNS_OF_199 = ("A" * 199 + " ") * 5
+RUN_NOT_ASCII = "word " * 100 + "я" * 600
+LINES_49 = "\n".join([LISTING_LINE] * 49)
+LINES_79_OF_100_SHORT = "\n".join([LISTING_LINE] * 79 + [LONG_LINE] * 21)
+LINES_49_AND_BLANK_ONES = "\n".join(["  " + LISTING_LINE] * 49 + ["   "] * 30)
+NINE_TAGS = "<b>word</b> " * 4 + "<br> " + "word " * 200
+LESS_THAN_SIGNS = "if a < b and b > c then " * 40
+# Where a limit is counted on the body as stored and where after stripping it
+LONG_WITH_ITS_LINE_END = "word " * 150 + "\n"  # 751 as stored, 749 stripped
+RUN_UNDER_HALF_AS_STORED = "A" * 500 + " word" * 99 + " " * 10  # 500 of 1,005, and of 995 stripped
+LINES_OF_30 = "\n".join(["x" * 30] * 50)
+LINES_30_SHORT_OF_50 = "\n".join([LISTING_LINE] * 30 + [LONG_LINE] * 20 + [""] * 60)
+# What stands at the start of page source, one for each of SOURCE_STARTS that
+# has no row of its own below
+SOURCE_OPENINGS = ("<html>", '<?xml version="1.0"?>', "<head>", "<body>", "<script>", "<blockquote>", "<iframe src=x>")
+# A 32-byte key as base64 is 44 characters, the last of them a =
+KEY_BASE64 = base64.b64encode(OPAQUE_BYTES[:32])
+# Long texts that give passwords, and the ones a label or a secret short of it
+HASHED = "SECRET{" + "ab" * 32 + "}"
+TWO_PASSWORD_LABELS = "word " * 150 + "\nPassword: one\nпароль - two"
+ONE_PASSWORD_LABEL = "word " * 150 + "\nthe guard asked for the password: nobody knew it"
+THREE_SECRETS = "word " * 150 + f"\n{HASHED} {HASHED} {HASHED}"
+TWO_SECRETS = "word " * 150 + f"\n{HASHED} {HASHED}"
+# a hash behind an ordinary word and a colon is not counted, as in some_secrets
+THREE_HASHED_WORDS = "word " * 150 + f"\nsize:{HASHED} genre:{HASHED} year:{HASHED}"
+
+# body, templated, hrefs, how many of them sit in a list item, and what holds.
+# Each shape that holds stands beside the nearest one that does not.
+COMPUTED_SHAPES = [
+    ("an ordinary body of ordinary length", None, (), 0, {}),
+    # --- empty_body: under 20 characters, counted after stripping ---
+    ("", None, (), 0, {"empty_body": "0 characters"}),
+    ("   \n", None, (), 0, {"empty_body": "0 characters"}),
+    ("x" * 19, None, (), 0, {"empty_body": "19 characters"}),
+    ("  " + "x" * 19 + "\n", None, (), 0, {"empty_body": "19 characters"}),
+    ("x" * 20, None, (), 0, {}),
+    # --- long_text_no_link: over 750 characters (3,000 until 6 December) ---
+    ("word " * 150 + "s", None, (), 0, {"long_text_no_link": "751 characters"}),
+    ("word " * 150, None, (), 0, {}),
+    # the 750 are of the body as stored, the line end at its foot included
+    (LONG_WITH_ITS_LINE_END, None, (), 0, prose(LONG_WITH_ITS_LINE_END)),
+    # a link behind the words, wherever it leads out
+    ("word " * 300, None, ["https://files.example.com/setup.exe"], 0, {}),
+    ("word " * 300, None, ["t.me/somenews"], 0, {}),
+    # but a link to another Telegraph page is the next chapter, and one into
+    # a site the page was copied from leads nowhere here
+    ("word " * 300, None, [PAGE_LINK], 0, prose("word " * 300)),
+    # two are still chapters; three are a page of links with text around them
+    ("word " * 300, None, [PAGE_LINK, "/Some-Title-10-12-2"], 0, prose("word " * 300)),
+    ("word " * 300, None, [PAGE_LINK, "/Some-Title-10-12-2", "/Other-Title-10-13"], 0, {}),
+    ("word " * 300, None, ["/news/7", "#top"], 0, prose("word " * 300)),
+    # guard: half of the body or more in unbroken ASCII runs of 200 and up
+    ("word " * 100 + "A" * 500, None, (), 0, {}),
+    (RUN_UNDER_HALF, None, (), 0, prose(RUN_UNDER_HALF)),
+    (RUNS_OF_199, None, (), 0, prose(RUNS_OF_199)),  # 199 is a long word, not a run
+    (RUN_NOT_ASCII, None, (), 0, prose(RUN_NOT_ASCII)),  # and a run is ASCII
+    ("word " * 100 + ("A" * 200 + " ") * 3, None, (), 0, {}),  # 200 is a run
+    # the half is of the body as stored too
+    (RUN_UNDER_HALF_AS_STORED, None, (), 0, prose(RUN_UNDER_HALF_AS_STORED)),
+    # guard: a listing is 50 lines or more, four in five under 30 characters
+    ("\n".join([LISTING_LINE] * 50), None, (), 0, {}),
+    (LINES_49, None, (), 0, prose(LINES_49)),
+    ("\n".join(["x" * 29] * 50), None, (), 0, {}),
+    (LINES_OF_30, None, (), 0, prose(LINES_OF_30)),  # 30 characters is not a short line
+    ("\n".join([LISTING_LINE] * 40 + [LONG_LINE] * 10), None, (), 0, {}),
+    (LINES_79_OF_100_SHORT, None, (), 0, prose(LINES_79_OF_100_SHORT)),
+    # a line is measured after stripping it, and an empty one is no line
+    ("\n\n".join([LISTING_LINE + " " * 10] * 50), None, (), 0, {}),
+    (LINES_49_AND_BLANK_ONES, None, (), 0, prose(LINES_49_AND_BLANK_ONES)),
+    # nor is an empty line a short one: 30 short lines of 50, and 60 empty
+    (LINES_30_SHORT_OF_50, None, (), 0, prose(LINES_30_SHORT_OF_50)),
+    # guard: page source, by how it starts or by ten tags
+    ("<!DOCTYPE html>\n" + "word " * 200, None, (), 0, {}),
+    ("\n  <Div class=x>" + "word " * 200, None, (), 0, {}),
+    *((opening + "\n" + "word " * 200, None, (), 0, {}) for opening in SOURCE_OPENINGS),
+    ("<b>word</b> " * 5 + "word " * 200, None, (), 0, {}),
+    ("word " * 250 + "<b>word</b> " * 5, None, (), 0, {}),  # the tags are looked for past the start
+    (NINE_TAGS, None, (), 0, prose(NINE_TAGS)),
+    (LESS_THAN_SIGNS, None, (), 0, prose(LESS_THAN_SIGNS)),
+    # guard: a sheet of accounts gives passwords: two labels, or three hashed secrets
+    (TWO_PASSWORD_LABELS, None, (), 0, {}),
+    (ONE_PASSWORD_LABEL, None, (), 0, prose(ONE_PASSWORD_LABEL)),
+    (THREE_SECRETS, None, (), 0, {}),
+    (TWO_SECRETS, None, (), 0, prose(TWO_SECRETS)),
+    (THREE_HASHED_WORDS, None, (), 0, prose(THREE_HASHED_WORDS)),
+    # --- telegraph_link_chain: ten links to pages, and half of all links ---
+    ("x" * 50, None, [PAGE_LINK] * 10, 0, {"telegraph_link_chain": "10 of 10 links"}),
+    ("x" * 50, None, [PAGE_LINK] * 10 + sites(10, 3), 0, {"telegraph_link_chain": "10 of 20 links"}),
+    ("x" * 50, None, [PAGE_LINK] * 10 + sites(11, 3), 0, {}),
+    # a chain is of relative links: the same page named in full ten times is not one
+    ("x" * 50, None, ["https://telegra.ph/Some-Title-10-12"] * 10, 0, {}),
+    # --- telegraph_hop: up to nine links, all to pages, under 200 characters ---
+    ("x" * 50, None, [PAGE_LINK] * 9, 0, {"telegraph_hop": "9 links"}),
+    ("x" * 200, None, [PAGE_LINK], 0, {"telegraph_hop": "1 link"}),
+    ("\n" + "x" * 200 + "\n", None, [PAGE_LINK], 0, {"telegraph_hop": "1 link"}),  # counted after stripping
+    ("x" * 201, None, [PAGE_LINK], 0, {}),
+    ("x" * 50, None, [PAGE_LINK, "https://telegra.ph/Other-Title-11-01-2"], 0, {"telegraph_hop": "2 links"}),
+    ("x" * 50, None, [PAGE_LINK, "https://example.com/"], 0, {}),
+    ("x" * 50, None, ["/Some-Title"], 0, {}),
+    # or the body is one address of a page and nothing else, link or no link
+    ("https://telegra.ph/Some-Title-10-12\n", None, (), 0, {"telegraph_hop": "the body is one address"}),
+    ("https://telegra.ph/Some-Title-10-12 today", None, (), 0, {}),
+    # The body's way in holds beside a link that is no page link. On the
+    # backup that link is the body's own address, with no title in its path
+    ("https://telegra.ph/-10-12-3", None, ["https://telegra.ph/-10-12-3"], 0, {"telegraph_hop": "the body is one address"}),
+    # --- telegram_only_links: a link, every link to Telegram, 1,000 characters ---
+    ("x" * 1000, None, [CHANNEL], 0, {"telegram_only_links": "1 link"}),
+    ("  " + "x" * 1000 + "\n", None, [CHANNEL], 0, {"telegram_only_links": "1 link"}),  # counted after stripping
+    ("x" * 1001, None, [CHANNEL], 0, {}),
+    ("x" * 50, None, [CHANNEL, "tg://resolve?domain=somenews", "t.me/other"], 0, {"telegram_only_links": "3 links"}),
+    ("x" * 50, None, [CHANNEL, "https://example.com/"], 0, {}),
+    ("x" * 50, None, [CHANNEL, PAGE_LINK], 0, {}),
+    ("x" * 50 + " https://t.me/somenews", None, (), 0, {}),
+    # --- link_farm: 40 different links out, 10 sites, under half in list items ---
+    ("x" * 50, None, sites(40, 10), 0, {"link_farm": "40 links to 10 sites"}),
+    ("x" * 50, None, sites(39, 10), 0, {}),
+    ("x" * 50, None, sites(40, 9), 0, {}),
+    ("x" * 50, None, sites(20, 10) * 2, 0, {}),  # the same 20, twice
+    ("x" * 50, None, [url.partition("://")[2] for url in sites(40, 10)], 0, {}),  # no scheme, so no site
+    ("x" * 50, None, sites(40, 10), 19, {"link_farm": "40 links to 10 sites"}),
+    ("x" * 50, None, sites(40, 10), 20, {}),
+    # half of all the links, the repeats counted: 20 of these 80 are listed
+    ("x" * 50, None, sites(40, 10) * 2, 20, {"link_farm": "40 links to 10 sites"}),
+    ("x" * 50, None, sites(39, 9) + ["https:///nowhere"], 0, {}),  # a link with no site adds none
+    # --- link_list_body: 20 different links out, and the body is 70% addresses ---
+    ("\n".join(TWENTY_URLS), None, TWENTY_URLS, 0, {"link_list_body": "20 links"}),
+    ("\n".join(TWENTY_URLS[:19]), None, TWENTY_URLS[:19], 0, {}),
+    ("\n".join(TWENTY_URLS), None, TWENTY_URLS[:19], 0, {}),  # typed, and one never made a link
+    ("book " * 200, None, TWENTY_URLS, 0, {}),
+    (padded_to_share(TWENTY_URLS, 70), None, TWENTY_URLS, 0, {"link_list_body": "20 links"}),
+    (padded_to_share(TWENTY_URLS, 70) + "x", None, TWENTY_URLS, 0, {}),
+    (padded_to_share(TWENTY_URLS, 70) + "\n\n\n", None, TWENTY_URLS, 0, {"link_list_body": "20 links"}),  # of the stripped body
+    # 20 linked pictures and no text: no address is in the body, so it is not a body of links
+    ("", None, TWENTY_URLS, 0, {"empty_body": "0 characters"}),
+    ("\n".join(TWENTY_URLS), None, TWENTY_URLS, 9, {"link_list_body": "20 links"}),
+    ("\n".join(TWENTY_URLS), None, TWENTY_URLS, 10, {}),
+    # --- affiliate_stub: under 20 characters over one link out with three numbers in its query ---
+    ("open me", None, [STUB_LINK], 0, {"empty_body": "7 characters", "affiliate_stub": "3 numeric values"}),
+    ("x" * 20, None, [STUB_LINK], 0, {}),
+    ("open me", None, [STUB_LINK, STUB_LINK], 0, {"empty_body": "7 characters"}),
+    ("open me", None, ["https://track.example.com/?a=12&c=34&o=x56"], 0, {"empty_body": "7 characters"}),
+    ("open me", None, ["https://track.example.com/12/34/56?a=12&c=34"], 0, {"empty_body": "7 characters"}),
+    # digits of another script are digits to str.isdigit and not to a tracker
+    ("open me", None, ["https://track.example.com/?a=١٢&c=٣٤&o=٥٦"], 0, {"empty_body": "7 characters"}),
+    ("open me", None, ["//track.example.com/?a=12&c=34&o=56"], 0, {"empty_body": "7 characters"}),
+    # an address urlsplit refuses
+    ("open me", None, ["https://[track/?a=12&c=34&o=56"], 0, {"empty_body": "7 characters"}),
+    ("open me", None, [STUB_LINK + "&p=" + "x" * (2000 - len(STUB_LINK) - 3)], 0, {"empty_body": "7 characters", "affiliate_stub": "3 numeric values"}),
+    ("open me", None, [STUB_LINK + "&p=" + "x" * (2001 - len(STUB_LINK) - 3)], 0, {"empty_body": "7 characters"}),
+    # a link that stays on Telegraph, under any of its names, is no redirect;
+    # a site whose name only ends in the same letters is another site
+    ("open me", None, ["https://www.telegra.ph/x?a=12&c=34&o=56"], 0, {"empty_body": "7 characters"}),
+    ("open me", None, ["https://example-telegra.ph/?a=12&c=34&o=56"], 0, {"empty_body": "7 characters", "affiliate_stub": "3 numeric values"}),
+    # --- price_list_repeated_link: five prices over one link out, five times ---
+    (FIVE_PRICES, None, [SHOP_LINK] * 5, 0, {"price_list_repeated_link": "5 prices, one link 5 times"}),
+    (FIVE_PRICES + " $ 7,50", None, [STUB_LINK, *[SHOP_LINK] * 6, STUB_LINK], 3, {"price_list_repeated_link": "6 prices, one link 6 times"}),
+    # the same price five times is five prices
+    ("Thing $9.99\n" * 5, None, [SHOP_LINK] * 5, 0, {"price_list_repeated_link": "5 prices, one link 5 times"}),
+    (FIVE_PRICES, None, [SHOP_LINK] * 4, 0, {}),
+    (FIVE_PRICES, None, [SHOP_LINK] * 4 + [STUB_LINK] * 4, 0, {}),  # eight links, and none of them five times
+    (FIVE_PRICES.replace("$14.99", "14.99"), None, [SHOP_LINK] * 5, 0, {}),
+    (FIVE_PRICES.replace("$", "€"), None, [SHOP_LINK] * 5, 0, {}),
+    (FIVE_PRICES, None, (), 0, {}),
+    # a link that stays on Telegraph, or carries no scheme, is not a link out
+    (FIVE_PRICES, None, ["/news/7"] * 5, 0, {}),
+    (FIVE_PRICES, None, [SHOP_LINK.partition("://")[2]] * 5, 0, {}),
+    # --- opaque_body: one encoded run of bytes that are not text ---
+    (OPAQUE, None, (), 0, {"opaque_body": "96 characters of base64"}),
+    ("\n " + OPAQUE + " \n", None, (), 0, {"opaque_body": "96 characters of base64"}),
+    (OPAQUE[:64], None, (), 0, {"opaque_body": "64 characters of base64"}),
+    (OPAQUE[:63], None, (), 0, {}),
+    (OPAQUE_BYTES[:72].hex(), None, (), 0, {"opaque_body": "144 characters of hex"}),
+    (base64.b85encode(OPAQUE_BYTES[:72]).decode("ascii"), None, (), 0, {"opaque_body": "90 characters of base85"}),
+    # the run is long, and it is not prose
+    (base64.b64encode(OPAQUE_BYTES).decode("ascii"), None, (), 0, {"opaque_body": "800 characters of base64"}),
+    # 800 characters of an encoded sentence are a long word: text, and no link
+    (base64.b64encode((SENTENCE * 14)[:600].encode("ascii")).decode("ascii"), None, (), 0, {}),
+    # wrapped: every piece but the last is 60 or more, the line break is not
+    # counted, and the pieces together are 64 or more
+    (OPAQUE[:60] + "\n" + OPAQUE[60:], None, (), 0, {"opaque_body": "96 characters of base64"}),
+    (OPAQUE[:59] + "\n" + OPAQUE[59:], None, (), 0, {}),
+    (OPAQUE[:60] + "\n" + OPAQUE[60:63], None, (), 0, {}),  # 64 characters with the line break, 63 without
+    # 24 different characters, or 12 of hex
+    ("ABCDEFGHIJKLMabcdefghi01" * 3, None, (), 0, {"opaque_body": "72 characters of base64"}),
+    ("ABCDEFGHIJKLMabcdefgh01" * 4, None, (), 0, {}),
+    # and base64 of bytes has a digit, a capital and a small letter: letters
+    # typed with a flat hand and a long camel-case name have not
+    ("ABCDEFGHIJKLMNOPQRSTUVWX" * 3, None, (), 0, {}),
+    ("ABCDEFGHIJKLMabcdefghijk" * 3, None, (), 0, {}),
+    ("abcdefghijklmnopqrstuv01" * 3, None, (), 0, {}),
+    ("ABCDEFGHIJKLMNOPQRSTUV01" * 3, None, (), 0, {}),
+    ("getTheUserAccountSettingsFromTheRemoteConfigurationServiceProviderFactoryBean", None, (), 0, {}),
+    # the same is asked of the inner run of a token encoded twice
+    (("ABCDEFGHIJKLMNOPQRSTUVWX" * 2).encode("ascii").hex(), None, (), 0, {}),
+    ("0123456789ab" * 6, None, (), 0, {"opaque_body": "72 characters of hex"}),
+    ("0123456789a" * 6, None, (), 0, {}),
+    ("0123456789abAB" * 6, None, (), 0, {}),  # not hex, and 14 characters are too few for base64
+    # encoded twice: the inner run is base64 of 44 characters or more, of bytes that are not text
+    (KEY_BASE64.hex(), None, (), 0, {"opaque_body": "88 characters of hex"}),
+    (KEY_BASE64.rstrip(b"=").hex(), None, (), 0, {}),  # 43 characters
+    # an inner run of hex has 16 different characters at most, and 24 are asked of it
+    (base64.b64encode(OPAQUE_BYTES[:36].hex().encode("ascii")).decode("ascii"), None, (), 0, {}),
+    # a sentence encoded twice is text in the end
+    (base64.b64encode(base64.b64encode((SENTENCE * 3).encode("ascii"))).decode("ascii"), None, (), 0, {}),
+]
+
+
 def test_the_computed_rules_in_the_table_are_the_ones_computed_rules_returns():
     in_table = {r.name for r in RULES if r.where == "computed"}
-    returned = set(computed_rules("", "ab" * 32)) | set(computed_rules("x" * 3001))
+    returned = set(computed_rules("x" * 100, "ab" * 32))
+    for body, templated, hrefs, in_list, _held in COMPUTED_SHAPES:
+        returned |= set(computed_rules(body, templated, hrefs, in_list))
     assert returned == in_table == {
         "templated_body",
         "template_spam",
+        "opaque_body",
+        "telegram_only_links",
+        "telegraph_link_chain",
+        "telegraph_hop",
+        "link_farm",
+        "link_list_body",
+        "affiliate_stub",
+        "price_list_repeated_link",
         "empty_body",
         "long_text_no_link",
     }
 
 
-def test_an_ordinary_body_holds_no_computed_rule():
-    assert computed_rules("an ordinary body of ordinary length") == {}
+@pytest.mark.parametrize("body, templated, hrefs, in_list, held", COMPUTED_SHAPES)
+def test_computed_rules_hold_for_a_shape_and_not_for_the_nearest_one(body, templated, hrefs, in_list, held):
+    assert computed_rules(body, templated, hrefs, in_list) == held
 
 
 def test_a_templated_body_holds_both_template_rules_with_the_same_evidence():
@@ -272,28 +528,6 @@ def test_a_templated_body_holds_both_template_rules_with_the_same_evidence():
         "templated_body": "body abcdef012345",
         "template_spam": "body abcdef012345",
     }
-
-
-@pytest.mark.parametrize(
-    "body, evidence",
-    [
-        ("", "0 characters"),
-        ("   \n", "0 characters"),
-        ("x" * 19, "19 characters"),
-        ("  " + "x" * 19 + "\n", "19 characters"),
-    ],
-)
-def test_a_body_under_twenty_characters_holds_empty_body_and_says_how_many(body, evidence):
-    assert computed_rules(body) == {"empty_body": evidence}
-
-
-def test_a_body_of_twenty_characters_does_not_hold_empty_body():
-    assert computed_rules("x" * 20) == {}
-
-
-def test_a_body_over_three_thousand_characters_with_no_link_holds_long_text_no_link():
-    assert computed_rules("x" * 3001) == {"long_text_no_link": "3,001 characters"}
-    assert computed_rules("x" * 3000) == {}
 
 
 @pytest.mark.parametrize("link", ["https://example.com", "t.me/somenews", "vless://x@y"])
@@ -371,9 +605,113 @@ def test_link_targets_gives_each_target_once_in_page_order():
     assert link_targets(content, "") == ["https://b.example.com/", "https://a.example.com/"]
 
 
-@pytest.mark.parametrize("content", [None, "not json", "[]", json.dumps([{"tag": "a", "attrs": {"href": 7}, "children": ["x"]}])])
-def test_link_targets_of_nothing_readable_is_empty(content):
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        "",
+        "not json",
+        "[]",
+        json.dumps([{"tag": "a", "attrs": {"href": 7}, "children": ["x"]}]),
+        # JSON, and not a list of nodes
+        "7",
+        "null",
+        '"https://example.com/"',
+        json.dumps({"tag": "a", "attrs": {"href": "https://example.com/"}}),
+        # JSON that Python will not read: a number of more digits than it
+        # converts, and brackets nested deeper than it follows
+        pytest.param("[" + "1" * 4301 + "]", id="a number of 4,301 digits"),
+        pytest.param("[" * 100_000 + "]" * 100_000, id="100,000 brackets deep"),
+    ],
+)
+def test_content_nobody_can_read_has_no_link_targets_and_no_hrefs(content):
     assert link_targets(content, "text") == []
+    assert page_hrefs(content_nodes(content)) == ([], 0)
+
+
+def test_page_hrefs_gives_every_href_in_page_order_and_counts_the_ones_in_a_list_item():
+    nodes = [
+        {"tag": "p", "children": ["see ", anchor("https://b.example.com/"), anchor("/Some-Title-10-12")]},
+        # a picture is on the page; it is not where the page leads
+        {"tag": "img", "attrs": {"src": "https://pictures.example.com/a.jpg"}},
+        {
+            "tag": "ul",
+            "children": [
+                {"tag": "li", "children": [anchor("https://a.example.com/"), {"tag": "b", "children": [anchor("https://b.example.com/")]}]},
+                {"tag": "li", "attrs": {"href": "https://c.example.com/"}},
+                # in the list and in none of its items
+                anchor("https://d.example.com/"),
+            ],
+        },
+        anchor("#top"),
+    ]
+    assert page_hrefs(nodes) == (
+        ["https://b.example.com/", "/Some-Title-10-12", "https://a.example.com/", "https://b.example.com/", "https://c.example.com/", "https://d.example.com/", "#top"],
+        3,
+    )
+    # What link_targets is handed is the same parse, and it reads it the same
+    assert link_targets(nodes, "") == link_targets(json.dumps(nodes), "")
+    # A stack, not recursion: nodes 5,000 deep, with the list item at the top
+    deep = anchor("https://deep.example.com/")
+    for _ in range(5000):
+        deep = {"tag": "b", "children": [deep]}
+    assert page_hrefs([{"tag": "li", "children": [deep]}]) == (["https://deep.example.com/"], 1)
+    # Whoever posts the page chooses the JSON: nothing here is a link, and nothing raises
+    odd = [
+        None,
+        7,
+        "https://text.example.com/",
+        [anchor("https://in-a-list.example.com/")],
+        {"tag": "a"},
+        {"tag": "a", "attrs": None},
+        {"attrs": ["href"]},
+        {"attrs": "href"},
+        {"attrs": {"href": 7}},
+        {"attrs": {"href": ""}},
+        {"attrs": {"href": None}},
+        {"attrs": {"href": ["https://x.example.com/"]}},
+        {"children": "https://x.example.com/"},
+        {"children": {"attrs": {"href": "https://x.example.com/"}}},
+        {"children": None},
+        {"tag": ["li"], "attrs": {"href": "https://kept.example.com/"}},
+    ]
+    assert page_hrefs(odd) == (["https://kept.example.com/"], 0)
+
+
+def test_score_snapshot_parses_the_content_once_and_every_rule_about_links_reads_that_parse(monkeypatch):
+    parsed = []
+
+    def counted_loads(*args, **kwargs):
+        parsed.append(args)
+        return json.loads(*args, **kwargs)
+
+    # classify's own name for the module is replaced, not the module's
+    # function: nobody else's json.loads is counted or changed
+    monkeypatch.setattr(graphwatch.classify, "json", SimpleNamespace(loads=counted_loads))
+
+    def stored(nodes):
+        text = page_text({"title": "Title", "description": "", "content": nodes})
+        result = score_snapshot((7, 3, "Title", "", text, json.dumps(nodes)), frozenset(), THRESHOLD)
+        assert result[:4] == (7, 3, 0, False)
+        return result[5], result[6]
+
+    chain = [{"tag": "p", "children": ["more: "] + [anchor(f"/Some-Title-10-12-{n}", "next ") for n in range(10)]}]
+    assert stored(chain) == (
+        [("telegraph_link_chain", 4, "10 of 10 links", 1)],
+        [("telegraph_funnel", 4, True, True)],
+    )
+    assert len(parsed) == 1
+    # The list-item count gets there too: the same 40 links are a farm, and
+    # inside list items they are a reference list
+    links = [anchor(url, "book ") for url in sites(40, 10)]
+    assert [name for name, *_rest in stored(links)[0]] == ["link_farm"]
+    assert stored([{"tag": "ul", "children": [{"tag": "li", "children": [link]} for link in links]}]) == ([], [])
+    # A picture or an embed from another site is not a link: the text beside
+    # it is still prose. The same address behind a word is a link
+    picture = {"tag": "img", "attrs": {"src": "https://pictures.example.com/a.jpg"}}
+    embed = {"tag": "iframe", "attrs": {"src": "https://video.example.com/embed/1"}}
+    assert stored([SENTENCE * 20, picture, embed])[1] == [("prose", 4, True, True)]
+    assert stored([SENTENCE * 20, anchor("https://pictures.example.com/a.jpg", "a picture")])[1] == []
 
 
 def test_a_lure_with_hyperlinked_text_gets_the_file_link_and_not_prose():

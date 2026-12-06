@@ -47,15 +47,26 @@ from graphwatch.rules import (
     counted_secret,
     decodes_to_pointer,
     decodes_to_printable,
+    encoded_share,
+    goes_to_telegraph,
     has_public_ip,
     has_token_in_path,
+    is_account_sheet,
     is_archive_link,
     is_bare_pointer,
     is_executable_link,
+    is_listing,
+    is_page_link,
+    is_page_source,
     is_pointer,
     is_public_ip,
     is_spoof,
+    is_telegram_link,
+    is_telegraph_link,
     labels_for,
+    link_host,
+    numeric_query_values,
+    opaque_encoding,
     primary_label,
     render_categories,
     render_table,
@@ -186,11 +197,20 @@ def test_every_rule_is_a_row_the_engine_can_use():
             assert r.where in ("page", "body", "description"), r.name
     # category_scores drops a category it does not know
     assert {r.category for r in RULES} == set(CATEGORIES)
+    # A rule counts beside pattern rules of its own category, which
+    # apply_rules has in hand when it drops a hit; a misspelt name would
+    # switch the rule off without a word
+    by_name = {r.name: r for r in RULES}
+    for r in RULES:
+        for name in r.beside:
+            assert by_name[name].pattern is not None and by_name[name].category == r.category, r.name
+    assert [r.name for r in RULES if r.beside] == ["password_label"]
 
 
 def test_a_rule_and_a_hit_have_the_defaults_the_resolver_rules_rely_on():
     r = custom()
     assert (r.category, r.min_matches, r.gate, r.check) == ("resolver", 1, None, None)
+    assert r.beside == ()
     assert Hit(r, "x").matches == 1
 
 
@@ -940,7 +960,7 @@ GATE_CORPUS = [
     "https://t.me/proxy?server=8.8.8.8&port=443&secret=SECRET{" + "ab" * 32 + "}",
     "TG://PROXY?SERVER=8.8.8.8&PORT=443",
     ("user@mail.example.com:SECRET{" + "ab" * 32 + "}\n") * 4,
-    ("panel password: SECRET{" + "ab" * 32 + "}\n") * 10,
+    ("panel password: SECRET{" + "ab" * 32 + "}\n") * 10 + "https://mega.nz/file/abc",
     "WARNING_BANNER\napi_id: 1\nAPI_HASH: SECRET{" + "ab" * 32 + "}",
     "HTTPS://FILES.EXAMPLE.COM/SETUP.EXE and https://files.example.com/a.zip",
     "mirror http://a2b3c4d5e6f7g2h3.ONION/ cvv",
@@ -973,11 +993,23 @@ GATE_CORPUS = [
     "login.example.pageſ.dev a.web.app a.fİrebaseapp.com a.vercel.app a.netlİfy.app a.gİthub.io a.glİtch.me "
     "a.repl.co a.onrender.com a.herokuapp.com a.000webhoſtapp.com a.weebly.com a.blogſpot.com a.wİxsite.com",
     "bİt.ly/a CLCK.RU/a tİnyurl.com/a cutt.ly/a iſ.gd/a goo.ſu/a vk.cc/a rb.gy/a ſhorturl.at/a tİny.cc/a ow.ly/a",
-    "паᲃпорт 1234, Прописка, ᲁата рождения, Адрес проживания, аᲁрес проживания",
+    "паᲃпорт 1234, Прописка, ᲁата рождения: 00.00.0000, Адрес проживания, аᲁрес проживания",
     "İntim vip, PORN, Порно, Секс, ᲃлив, Эскорт",
     "MDİSK and TeraBox links",
     "best caſino bonus, Казино, 1XBET, 1Wİn, Vavada, PIN-UP, pİnup, Букмекер",
     "vleſs://x VMESS://x ſs://x SSR://x trojan://x ſocks://x SOCKS5://x hyſteria://x hysterİa2://x tuİc://x",
+    # The pattern rules of 6 December, the same way
+    '{"ACCESS_TOKEN": "SECRET{' + "ab" * 32 + '}", "refreshToken":"eyJmYWtl", "Seſſion_Token" : "eyJ", "İd_token":"eyJ"}',
+    "Thing $ 10.99\n" * 10,
+    "PAſſWORD: x, Paſſcode = x, PWD-x, Пар\u1c82ль: x, ПАРОЛЯ \u2014 x, CONTRAſEÑA: x, ſenha: x, MOT DE PAſſE : x",
+    "AİRDROP rules, the aİrdrop dates, Аирдр\u1c82п",
+    "ПАРОЛЬ-SECRET{" + "ab" * 32 + "}, paſſ-SECRET{, PWD \t- x",
+    # and what they turn away with their gate open
+    "the compass: north, a bypass - here, passwords: many, пароль и логин, pass-through, PASSWORD-Manager",
+    "a pass\n- milk, password\n: x, pass-SECRETS",
+    '"token": "eyJmYWtl", "access_token": "none", "access_token" = "eyJmYWtl"',
+    "Thing $ 10.999, $ 10, $10.9\n" * 10,
+    "паспорт нужен, дата рождения не указана, дата рождения: 1990",
     # The rules whose gate comes from their check: one link to a page, so
     # that no other link's string opens the gate for it
     *(
@@ -1112,6 +1144,11 @@ def branch_samples(items, flags) -> list[str]:
     takes. All combinations of them while they are few; one change at a time
     from the plainest string when they are not."""
     options = [node_samples(op, value, flags) for op, value in items]
+    if len(items) > 1 and str(items[-1][0]) == "ASSERT" and items[-1][1][0] == 1:
+        # A look-ahead that ends a pattern takes up no text and asks for
+        # some: the field name of an identity rule matches only with a value
+        # behind it. What it asks for is put after the match
+        options[-1] = branch_samples(items[-1][1][1], flags)
     if math.prod(len(choice) for choice in options) <= 3000:
         return ["".join(parts) for parts in itertools.product(*options)]
     plain = [choice[0] for choice in options]
@@ -1293,7 +1330,60 @@ LONG_RUNS = {
     # lookbehind, so the pattern started again inside the run (second review
     # of 22 November)
     "plus signs": "a+" * 30000,
+    # --- for the checks of the computed rules (6 December): one link, or one
+    # body, of the shapes each of them looks for ---
+    "a link to a page": "/" + "a-" * 30000 + "10-12",
+    "a link to a telegraph page": "https://telegra.ph/" + "a-" * 30000 + "10-12",
+    "a link to telegram": "https://t.me/" + "a/" * 30000,
+    "query values": "https://example.com/?" + "a=1&" * 15000,
+    "slashes": "/" * 60000,
+    "tags": "<a>" * 20000,
+    "tags never closed": ("<" + "a" * 200) * 300,
+    "short lines": "ab\n" * 20000,
+    "pieces of sixty": ("A" * 60 + "\n") * 1000,
+    "pieces of one": "A " * 30000,
+    "base64 of base64": base64.b64encode(base64.b64encode(bytes(range(256)) * 130)).decode("ascii"),
+    "base85 punctuation": "!#$%&()*" * 7500,
+    # --- for the pattern rules of 6 December: each new or changed pattern
+    # started as often as 60,000 characters allow, and never finished ---
+    "hashed ids in paths": ("/SECRET{" + "ab" * 32 + "}") * 820,
+    "logins of 64 and no colon": ("a" * 64 + " ") * 920,
+    "logins of 64 and a slash": ("a" * 63 + ":/SECRET{" + "ab" * 32 + "}") * 440,
+    "token keys": '"access_token"    :    "' * 2600,
+    "token keys never closed": '"access_token' * 4600,
+    "quotes": '"' * 60000,
+    "prices cut short": "$ 12345." * 7500,
+    "prices with a third decimal": "$12345.123" * 6000,
+    "dollar signs": "$ " * 30000,
+    "password labels with no separator": "password   " * 5400,
+    "pass repeated": "pass" * 15000,
+    "password compounds": "pass-word " * 6000,
+    "password and three spaces": "pass   " * 8500,
+    "password and three line ends": "pass\n\n\n" * 8500,
+    "password and a hyphen before a marker cut short": "pass-SECRET" * 5400,
+    "passport fields": "паспорт " * 7500,
+    "passport fields and thirty letters": ("паспорт" + "x" * 30) * 1600,
+    "birth date fields": "дата рождения ...... " * 2800,
+    "birth date fields and a digit": "дата рождения 1" * 4000,
+    "drainer words": "wallet connect airdrop " * 2600,
 }
+
+# The checks the computed rules make on one link or on one body. They are not
+# patterns of the table, and whoever posts the page chooses what they read
+# all the same
+LINK_AND_BODY_CHECKS = (
+    is_page_link,
+    is_telegraph_link,
+    is_telegram_link,
+    link_host,
+    goes_to_telegraph,
+    numeric_query_values,
+    encoded_share,
+    is_listing,
+    is_page_source,
+    is_account_sheet,
+    opaque_encoding,
+)
 
 
 @pytest.mark.parametrize("name", sorted(LONG_RUNS))
@@ -1306,6 +1396,8 @@ def test_no_rule_is_slow_on_a_long_unbroken_run(name, laptop_seconds):
         if r.pattern is None:
             continue
         assert laptop_seconds(lambda: list(r.pattern.finditer(text))) < 1.0, (r.name, name)
+    for check in LINK_AND_BODY_CHECKS:
+        assert laptop_seconds(lambda: check(text)) < 1.0, (check.__name__, name)
 
 
 # An ordinary page: a post of 1,400 characters in two languages with a channel

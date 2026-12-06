@@ -4,7 +4,7 @@
       --key data/sample-test-key.tsv
 
 The TSV has four columns: path, sample, label, sentence. A label is one of
-the fourteen category names, or benign, or unsure. Rows of the development
+the sixteen category names, or benign, or unsure. Rows of the development
 sample are skipped: those pages were read to write the rules, so they cannot
 judge them.
 
@@ -19,7 +19,7 @@ For each category the table gives how many of the test pages the classifier
 put there (by primary label) carry the same hand label, as counts: with 15
 pages a percentage alone would hide how coarse the figure is. The unlabelled
 row estimates what the classifier misses: how many of the pages it gave no
-label were hand-labelled as one of the nine intelligence categories. The
+label were hand-labelled as one of the ten intelligence categories. The
 near-miss row is the resolver's near-threshold pages.
 
 Prints Markdown and counts only. The database is opened read-only.

@@ -3,7 +3,7 @@
 Run from the repo root, on the machine that holds the full database:
 
   .venv/bin/python plan/analysis/draw_sample.py dev  DB data/sample-dev
-  .venv/bin/python plan/analysis/draw_sample.py test DB data/sample-test --exclude data/sample-dev.tsv
+  .venv/bin/python plan/analysis/draw_sample.py test DB data/sample-test --exclude data/sample-dev.tsv --screen data/screen.txt
 
 Each run writes three files next to each other:
 
@@ -39,6 +39,15 @@ test  drawn after the rule freeze, from the stored labels: up to 15 pages per
       misses. The flagged resolver pages are left out because they are read
       in full. Bodies in the --exclude file's pages are never drawn, so a
       page used to write a rule is never used to judge one.
+
+      Some pages are kept out of the draw by shape and counted instead of
+      read: a page with three or more links to other Telegraph pages, which
+      is judged by where its links lead and not by the excerpt in the
+      reading file, and a page whose text holds a line of the --screen file
+      (one phrase to a line; the file stays in data/, never in git, and an
+      empty one screens nothing by phrase). The screened pages are counted
+      per stratum and their paths go to NAME-screened.tsv, so the report can
+      say how many pages the sample does not speak for.
 """
 
 import argparse
@@ -52,7 +61,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from shape_survey import features, provisional  # noqa: E402
 
-from graphwatch.rules import CATEGORIES, THRESHOLD, body_of  # noqa: E402
+from graphwatch.classify import content_nodes, page_hrefs  # noqa: E402
+from graphwatch.rules import (  # noqa: E402
+    CATEGORIES,
+    THRESHOLD,
+    body_of,
+    is_page_link,
+    is_telegraph_link,
+)
 
 EXCERPT_CHARS = 1500
 DEV_WITH_URL = 65
@@ -61,6 +77,13 @@ DEV_NAMED = 100
 TEST_PER_CATEGORY = 15
 TEST_UNLABELLED = 50
 TEST_NEAR_MISS = 30
+
+# The screen's line for links to other Telegraph pages. It is 3 and not the 10
+# of telegraph_link_chain, so that a page a few links short of that rule is
+# kept out too. Counting any relative link would be too wide: 4,727 pages of
+# the backup of 23 November have three or more that are not Telegraph page
+# paths, a copied news page among them.
+SCREEN_MIN_PAGE_LINKS = 3
 
 LATEST = """
     JOIN snapshots s ON s.id = (
@@ -94,6 +117,31 @@ def excluded_bodies(conn, tsv: Path | None) -> set[str]:
         if row is not None:
             bodies.add(body_digest(*row))
     return bodies
+
+
+def screen_phrases(path: Path) -> list[str]:
+    """The phrases of a --screen file: one to a line, empty lines left out"""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [line.strip() for line in lines if line.strip()]
+
+
+def is_screened(text: str | None, content: str | None, phrases: list[str]) -> bool:
+    """Whether a page is kept out of the draw by its shape
+
+    Args:
+        text (str | None): snapshots.text
+        content (str | None): snapshots.content, the page's nodes as JSON
+        phrases (list[str]): the phrases of the --screen file
+
+    Returns:
+        bool: True when the text holds one of the phrases or three or more
+            links lead to other Telegraph pages
+    """
+    if any(phrase in (text or "") for phrase in phrases):
+        return True
+    hrefs, _in_list = page_hrefs(content_nodes(content))
+    page_links = sum(1 for href in hrefs if is_page_link(href) or is_telegraph_link(href))
+    return page_links >= SCREEN_MIN_PAGE_LINKS
 
 
 def take(candidates, quota: int, seen: set[str]) -> list[tuple]:
@@ -160,25 +208,36 @@ def draw_dev(conn) -> list[tuple]:
     return sample
 
 
-def draw_test(conn, excluded: set[str]) -> list[tuple]:
-    """The test sample: strata are the classifier's own primary labels"""
+def draw_test(conn, excluded: set[str], phrases: list[str]) -> tuple[list[tuple], list[tuple]]:
+    """The test sample: strata are the classifier's own primary labels
+
+    Returns:
+        tuple[list[tuple], list[tuple]]: the sample, and the (path, stratum)
+            of every page the screen kept out of the draw
+    """
     sql = f"""
     SELECT s.sha256, p.path, s.title, s.description, s.text, sc.score,
            (SELECT l.category FROM labels l
-            WHERE l.snapshot_id = s.id AND l.is_primary = 1)
+            WHERE l.snapshot_id = s.id AND l.is_primary = 1),
+           s.content
     FROM pages p {LATEST}
     JOIN scores sc ON sc.snapshot_id = s.id
     WHERE p.held_out = 0
       AND NOT EXISTS (SELECT 1 FROM scores f WHERE f.page_id = p.id AND f.flagged = 1)
     """
     by_stratum = {}
-    for sha, path, title, description, text, score, primary in conn.execute(sql):
+    screened = []
+    for sha, path, title, description, text, score, primary, content in conn.execute(sql):
         if primary == "resolver":
+            continue
+        stratum = primary or "unlabelled"
+        # Before anything else, so that a screened page is never a candidate
+        if is_screened(text, content, phrases):
+            screened.append((path, stratum))
             continue
         digest = body_digest(title, description, text)
         if digest in excluded:
             continue
-        stratum = primary or "unlabelled"
         by_stratum.setdefault(stratum, []).append((sha, digest, path, stratum))
         if 0 < score < THRESHOLD:
             by_stratum.setdefault("near-miss", []).append((sha, digest, path, "near-miss"))
@@ -190,7 +249,7 @@ def draw_test(conn, excluded: set[str]) -> list[tuple]:
         sample += take(by_stratum.get(category, []), TEST_PER_CATEGORY, seen)
     sample += take(by_stratum.get("unlabelled", []), TEST_UNLABELLED, seen)
     sample += take(by_stratum.get("near-miss", []), TEST_NEAR_MISS, seen)
-    return sample
+    return sample, screened
 
 
 def write_sample(conn, sample: list[tuple], name: str, out: Path) -> None:
@@ -219,24 +278,38 @@ def main(argv=None) -> None:
     parser.add_argument("db", type=Path)
     parser.add_argument("out", type=Path, help="output path without an extension")
     parser.add_argument("--exclude", type=Path, help="TSV of an earlier sample")
+    parser.add_argument("--screen", type=Path, help="file of phrases, one to a line; a page that holds one is not drawn")
     parser.add_argument("--force", action="store_true", help="replace an existing NAME.tsv")
     args = parser.parse_args(argv)
     if args.sample == "test" and args.exclude is None:
         raise SystemExit("the test sample needs --exclude with the development sample's TSV")
+    if args.sample == "test" and args.screen is None:
+        raise SystemExit("the test sample needs --screen with the file of phrases (it may be empty)")
     if Path(f"{args.out}.tsv").exists() and not args.force:
         raise SystemExit(
             f"{args.out}.tsv exists and may hold hand labels; pass --force to replace it"
         )
     conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    screened = []
     if args.sample == "dev":
         sample = draw_dev(conn)
     else:
-        sample = draw_test(conn, excluded_bodies(conn, args.exclude))
+        sample, screened = draw_test(
+            conn, excluded_bodies(conn, args.exclude), screen_phrases(args.screen)
+        )
     write_sample(conn, sample, args.sample, args.out)
     print(f"{len(sample)} pages written to {args.out}.txt, {args.out}.tsv and {args.out}-key.tsv")
     # Stratum sizes only: nothing from a page is printed.
     for stratum, pages in sorted(Counter(c[3] for c in sample).items()):
         print(f"  {stratum:<22}{pages:>4}")
+    if args.sample == "test":
+        with open(f"{args.out}-screened.tsv", "w", encoding="utf-8") as kept_out:
+            kept_out.write("path\tstratum\n")
+            for path, stratum in sorted(screened):
+                kept_out.write(f"{path}\t{stratum}\n")
+        print(f"{len(screened)} pages kept out by the screen, in {args.out}-screened.tsv")
+        for stratum, pages in sorted(Counter(s for _, s in screened).items()):
+            print(f"  {stratum:<22}{pages:>7}")
 
 
 if __name__ == "__main__":

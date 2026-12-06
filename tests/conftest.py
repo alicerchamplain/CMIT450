@@ -32,6 +32,32 @@ import time
 
 import pytest
 
+# A row of a parametrized test is named after its values, and a value can be
+# a made-up page of 4,000 characters: a failing row then printed as a wall
+# (72 names were over 300 characters on 6 December, the longest 4,212). A
+# string longer than LONG_ID_CHARS is named by its start and its length
+LONG_ID_CHARS = 80
+LONG_ID_START_CHARS = 40
+
+
+def pytest_make_parametrize_id(config, val, argname):
+    """Names a long string in a parametrized test's name by its start and its length
+
+    Args:
+        config: the pytest configuration, not used
+        val: one value of one row
+        argname: the name of the argument it is a value of, not used
+
+    Returns:
+        str | None: the short name with line ends and other alphabets written
+            as escapes; None for any other value, which leaves the name to
+            pytest
+    """
+    if isinstance(val, str) and len(val) > LONG_ID_CHARS:
+        start = val[:LONG_ID_START_CHARS].encode("unicode_escape").decode("ascii")
+        return f"{start}... {len(val):,} characters"
+    return None
+
 
 class NetworkUse(OSError):
     """Raised in place of a connection or a name lookup

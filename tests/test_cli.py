@@ -1260,11 +1260,14 @@ def test_run_classify_counts_labels_primaries_and_near_misses_per_category(mixed
         "proxy_list": (1, 1, 0),
         "placeholder": (3, 1, 0),  # a label on three pages, the primary one on one
         "telegram_funnel": (0, 0, 3),  # the advert's invite link
+        # the benign control page: 2,696 characters and no link, prose since
+        # the line went from 3,000 to 750 on 6 December
+        "prose": (1, 1, 0),
     }.items():
         got = (counts["labelled"][category], counts["primary"][category], counts["category_near_miss"][category])
         assert got == expected, category
     # every page is counted once: under its primary label, or as unlabelled
-    assert counts["unlabelled"] == 3
+    assert counts["unlabelled"] == 2
     assert sum(counts["primary"].values()) + counts["unlabelled"] == counts["pages"] == 11
 
 
@@ -1282,7 +1285,7 @@ def test_run_classify_logs_the_totals_then_one_line_per_category_then_the_unlabe
             "near", "misses", f"{counts['category_near_miss'][category]}",
         ]
     assert lines[3].split() == ["template_spam", "labelled", "3,", "primary", "3,", "near", "misses", "0"]
-    assert lines[-2].split() == ["unlabelled", "3", "(27.3%", "of", "pages)"]
+    assert lines[-2].split() == ["unlabelled", "2", "(18.2%", "of", "pages)"]
     assert lines[-1] == "scored every page: 11 snapshots, and 0 older ones again"
 
 
@@ -1363,12 +1366,36 @@ NIGHT_BODIES = (MARKER_BODY, PLAIN_BODY, PROXY_BODY + " and a few more words", S
 NIGHT_TITLES = ("Hello", "Notes", "Proxy", "Accounts", SPOOF_TITLE)
 
 
+def linked(href, words="here "):
+    return {"tag": "a", "attrs": {"href": href}, "children": [words]}
+
+
+# Pages of nodes, one for each rule that is worked out from where a page
+# leads or from its whole body (6 December). What these rules hold depends
+# on the one snapshot and on nothing else in the table, so an ordinary night
+# has no reason to score such a page again; the nights below say that it
+# stores what scoring it every night would
+NIGHT_LINK_PAGES = {
+    "telegraph_link_chain": [linked(f"/Some-Title-10-12-{n}") for n in range(10)],
+    "telegraph_hop": ["the rest is ", linked("/Some-Title-10-12")],
+    "telegram_only_links": [linked("https://t.me/somenews", "our channel")],
+    "link_farm": [linked(f"https://site{n % 10}.example.com/page/{n}", "book ") for n in range(40)],
+    "link_list_body": [linked(url, url + "\n") for url in (f"https://site.example.com/page/{n}" for n in range(20))],
+    "affiliate_stub": [linked("https://track.example.com/?a=12&c=34&o=56", "open me")],
+    "price_list_repeated_link": [f"Thing {n} $1{n}.99 " for n in range(5)] + [linked("https://shop.example.com/?tag=someone-20", "buy ")] * 5,
+    "opaque_body": [bytes((n * 197 + 13) % 256 for n in range(72)).hex()],
+    "long_text_no_link": [PLAIN_BODY * 20, {"tag": "img", "attrs": {"src": "https://pictures.example.com/a.jpg"}}],
+}
+NIGHT_PAGES = (*([body] for body in NIGHT_BODIES * 3), *NIGHT_LINK_PAGES.values())
+
+
 def test_ordinary_nights_store_what_scoring_every_page_each_night_would():
     # Two databases get the same pages and the same edits. One scores every
     # page every night (full=True); the other only what an ordinary night
     # scores. They must hold the same rows after every night, whatever the
     # batch size.
     did = {"scored": 0, "rescored": 0, "every_page": 0}
+    held = set()
     for seed in range(8):
         rng = random.Random(seed)
         every_night, ordinary = connect(":memory:"), connect(":memory:")
@@ -1380,16 +1407,16 @@ def test_ordinary_nights_store_what_scoring_every_page_each_night_would():
                 if paths and rng.random() < 0.5:
                     # a re-poll finds a page changed, sometimes twice before classify runs
                     path = rng.choice(paths)
-                    edits += [(path, rng.choice(NIGHT_TITLES), rng.choice(NIGHT_BODIES)) for _ in range(rng.randint(1, 2))]
+                    edits += [(path, rng.choice(NIGHT_TITLES), rng.choice(NIGHT_PAGES)) for _ in range(rng.randint(1, 2))]
                 else:
                     paths.append(f"Page-10-{10 + night}-{len(paths) + 1}")
-                    edits.append((paths[-1], rng.choice(NIGHT_TITLES), rng.choice(NIGHT_BODIES)))
+                    edits.append((paths[-1], rng.choice(NIGHT_TITLES), rng.choice(NIGHT_PAGES)))
             for conn in (every_night, ordinary):
                 ts = clock
-                for path, title, body in edits:
+                for path, title, content in edits:
                     ts += 60
                     page_id = upsert_page(conn, path, ts)
-                    add_snapshot(conn, page_id, {"title": title, "description": "", "content": [body]}, ts, KEY)
+                    add_snapshot(conn, page_id, {"title": title, "description": "", "content": content}, ts, KEY)
             clock += 86_400
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr("graphwatch.cli.CLASSIFY_BATCH", (1000, 1, 3)[seed % 3])
@@ -1404,10 +1431,14 @@ def test_ordinary_nights_store_what_scoring_every_page_each_night_would():
                 did["scored"] += some["scored"]
                 did["rescored"] += some["rescored"]
                 did["every_page"] += all_pages["scored"] + all_pages["rescored"]
+        held |= {rule for (rule,) in ordinary.execute("SELECT DISTINCT rule FROM hits")}
     # The nights did happen as described: templates came and went under
     # flagged pages, and the ordinary nights scored a fraction of the pages
     assert did["rescored"] > 0
     assert 0 < did["scored"] + did["rescored"] < did["every_page"] / 2
+    # and every rule that reads a page's links was stored on some night, from
+    # content that went through redaction, the database and the one parse
+    assert held >= set(NIGHT_LINK_PAGES)
 
 
 @pytest.mark.parametrize(

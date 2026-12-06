@@ -2,15 +2,18 @@
 
 import base64
 import binascii
+import codecs
 import functools
 import ipaddress
+import itertools
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from graphwatch.decode import (
     BYTE_DECODERS,
+    URLSAFE_TO_STANDARD,
     as_text,
     decode_base64_pointer,
     decode_pointer,
@@ -28,6 +31,7 @@ CATEGORIES = (
     "resolver",
     "template_spam",
     "pointer",
+    "encoded_blob",
     "leaked_credentials",
     "proxy_list",
     "malware_delivery",
@@ -36,6 +40,7 @@ CATEGORIES = (
     "phishing",
     "doxx",
     "telegram_funnel",
+    "telegraph_funnel",
     "seo_spam",
     "placeholder",
     "prose",
@@ -47,6 +52,7 @@ INTELLIGENCE = frozenset(
     [
         "resolver",
         "pointer",
+        "encoded_blob",
         "leaked_credentials",
         "proxy_list",
         "malware_delivery",
@@ -59,7 +65,76 @@ INTELLIGENCE = frozenset(
 
 # Computed rules: body length limits
 EMPTY_BODY_CHARS = 20
-LONG_TEXT_CHARS = 3000
+# 3,000 until 6 December. On the 200 development pages any line from 390 to
+# 773 gives the same labels, so 750 rests on one page; on the backup of 23
+# November 700 takes 537 more pages and 600 takes 2,858
+LONG_TEXT_CHARS = 750
+# A long text may link to its next part, which is another Telegraph page.
+# With more such links than this it is a page of links with text around
+# them. On the backup of 23 November 2,683 long texts have one or two (2,552
+# of them only to pages under their own title, the chapters of one story) and
+# 158 have three to nine, 153 of them only to other titles
+LONG_TEXT_MAX_PAGE_LINKS = 2
+# A long text that gives passwords is a sheet of accounts, not a story. One
+# password label can be a line of a story or of a guide; two or more, or as
+# many hashed secrets as some_secrets counts, make a sheet. On the backup 29
+# long texts have two labels or more and 54 count the secrets
+ACCOUNT_SHEET_MIN_LABELS = 2
+SOME_SECRETS_MIN_MATCHES = 3
+
+# Computed rules: where a page leads (plan/rule-refinement-plan-2026-12-06.md)
+# telegraph_link_chain: this many links to other Telegraph pages, and they are
+# half of all the page's links or more. 117,646 pages on the backup
+CHAIN_MIN_LINKS = 10
+# telegraph_hop: fewer links than a chain (ten is one), every one to a
+# Telegraph page, over a short body. 2,956 pages. At 1,000 characters it
+# takes 531 more and with them a chapter that links to its next part, which
+# is prose
+HOP_MAX_LINKS = 9
+HOP_MAX_BODY_CHARS = 200
+# telegram_only_links: every link goes to Telegram, over a short body: this
+# many characters at most, counted after stripping. 363,146 pages, 237,550 of
+# them template_spam already
+TELEGRAM_ONLY_MAX_BODY_CHARS = 1000
+# link_farm: this many different links out, to this many sites. 32,273 pages;
+# from 20 to 60 links and 5 to 20 sites the count runs from 25,971 to 33,126.
+# Not when half of the links or more are in list items: 18 pages go. The one
+# of them that was read is a reference list
+FARM_MIN_LINKS = 40
+FARM_MIN_HOSTS = 10
+# link_list_body: this many different links out, on any number of sites, and
+# their addresses are this much of the body. 362 pages that link_farm does
+# not take; at 10 links it is 661
+LINK_LIST_MIN_LINKS = 20
+LINK_LIST_URL_PERCENT = 70
+# affiliate_stub: the one link's query holds this many values that are a
+# number and nothing else, the ids a redirect counts its clicks by. 660 pages
+STUB_MIN_NUMERIC_VALUES = 3
+# and the link is no longer than this, so a query the poster made 64 KB long
+# is not read at all
+STUB_MAX_URL_CHARS = 2000
+
+# price_list: this many prices make a page a shop's listing. 4,125 pages on
+# the backup of 23 November, 4,113 of them under one shop title. At 5 prices
+# 21 of the 25 hits outside that title were finance news and price tables
+PRICE_LIST_MIN_PRICES = 10
+# price_list_repeated_link: or this many prices, on a page that puts one link
+# out behind this many of its words, the way a shop puts its own address
+# behind every "buy". 81 more pages, all under the shop title
+PRICE_LINK_MIN_PRICES = 5
+PRICE_LINK_MIN_REPEATS = 5
+
+# long_text_no_link, the guards. An encoded body is not prose: this share of
+# the body or more sits in ASCII runs with no whitespace of this length or
+# more. It takes the label off 470 pages; counting runs from 100 characters
+# took it off 54 more whose body is not encoded
+ENCODED_RUN_CHARS = 200
+ENCODED_SHARE = 0.5
+# A pasted listing is not prose: this many lines that are not empty, and this
+# many in a hundred of them shorter than a sentence. 474 pages
+LISTING_MIN_LINES = 50
+LISTING_SHORT_LINE_CHARS = 30
+LISTING_SHORT_PERCENT = 80
 
 # Common TLDs, useful for checking if a string contains a domain
 TLD = (
@@ -243,13 +318,18 @@ TELEGRAM_PATTERN = re.compile(
 #                     like Size:SECRET{...}; counted_secret decides if it counts.
 #                     At most 64 characters, so a long run with no colon in it
 #                     is not walked again from every one of its characters
-# (?<!://)          : not a proxy link's user id, which is hashed too but is
-#                     a proxy and not a leaked account
+# (?<!/)            : not right behind a slash. That is a hashed id as a
+#                     segment of a link's path, /item/SECRET{...}, which
+#                     token_in_path counts: counted here too, one fact made a
+#                     label on 132 pages, 129 of them link farms. It is also
+#                     a proxy link's user id, ://SECRET{...}, which is hashed
+#                     too but is a proxy and not a leaked account (until 6
+#                     December the pattern refused only that one, as (?<!://))
 # (?<!secret=)      : not a Telegram proxy link's secret, for the same reason
 # SECRET\{          : the marker redact.py writes
 # [0-9a-f]{64}\}    : the HMAC hex and the closing brace
 HASHED_SECRET_PATTERN = re.compile(
-    r"(?:[\w.+@-]{1,64}:)?(?<!://)(?<!secret=)SECRET\{[0-9a-f]{64}\}"
+    r"(?:[\w.+@-]{1,64}:)?(?<!/)(?<!secret=)SECRET\{[0-9a-f]{64}\}"
 )
 
 # The labels redact.py hashes a value after. A secret behind one of these is
@@ -270,6 +350,26 @@ COMBO_LINE_PATTERN = re.compile(r"[\w.+-]{1,64}@[\w-]+(?:\.[\w-]+)+:SECRET\{")
 # api_hash[\s\S]{0,200}?api_id : or the other way round
 TELEGRAM_API_PAIR_PATTERN = re.compile(
     r"api_id[\s\S]{0,200}?api_hash|api_hash[\s\S]{0,200}?api_id",
+    re.IGNORECASE | re.ASCII,
+)
+
+# What every match of SESSION_TOKEN_JSON_PATTERN holds: the end of its key.
+# The rule's gate
+SESSION_TOKEN_GATE = 'token"'
+
+# Regex for a session or API token as a JSON value, like "accessToken":"eyJ...
+# "(?:access_?token|session_?token|refresh_?token|id_?token)" : the key, whole
+#                     and in its quotes, with or without the underscore. A
+#                     bare "token" is left: a CSRF token and a push token
+#                     are written that way too
+# \s{0,4}:\s{0,4}"   : the colon and the quote that opens the value, with at
+#                     most four spaces on either side
+# (?:SECRET\{|eyJ)   : the value: hashed by redact.py, or a JWT left in clear,
+#                     which always starts with eyJ, base64 for {"
+# ASCII only: the key is a name in a program. No repeat holds another, and
+# the two that there are stop at 4. 474 pages on the backup of 23 November
+SESSION_TOKEN_JSON_PATTERN = re.compile(
+    r'"(?:access_?token|session_?token|refresh_?token|id_?token)"\s{0,4}:\s{0,4}"(?:SECRET\{|eyJ)',
     re.IGNORECASE | re.ASCII,
 )
 
@@ -444,6 +544,39 @@ RUN_COMMAND_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# The words of PASSWORD_LABEL_PATTERN, one to a branch. "mot de passe" holds
+# "pass" already; it is here so that the gate reads as the pattern does
+PASSWORD_LABEL_GATE = ("pass", "pwd", "парол", "contraseña", "senha", "mot de passe")
+
+# Regex for the label a password is written behind, like "Password: " or
+# "пароль - ", in English, Russian, Spanish, Portuguese and French
+# (?<![a-zа-яё])      : not inside a longer word: compass: and bypass - are
+#                       not labels
+# (?:pass(?:word|code)?|pwd|парол[ья]|contraseña|senha|mot de passe) : the word
+# [^\S\n]{0,3}[:=–—]  : then, past three spaces at most, the colon, equals
+#                       sign or dash the value follows. The spaces are on
+#                       the label's own line: a line that ends in "pass" over
+#                       a line that starts a list with "- " is not a label
+#                       (9 pages on the backup of 23 November hit only that
+#                       way, and none was labelled by it)
+# |[^\S\n]{1,3}-      : or a hyphen with space before it
+# |-(?:(?=SECRET\{)|(?![a-zа-яё])) : or a hyphen right behind the word, when
+#                       what follows is a value redaction hashed, or is not a
+#                       letter. Between the word and a letter the hyphen
+#                       joins two words, pass-through and two-pass-encode,
+#                       and is not a label. The pattern as the plan wrote it,
+#                       any hyphen taken, hit 1,189 pages on the backup of 23
+#                       November and newly labelled 377, 26 of them for two
+#                       words joined; this one hits 883 and newly labels 351
+# The value is not read: redaction has hashed it or will. Every repeat stops
+# at 3. Of the 883 pages, 73 hold the hyphen before a hashed value; of the
+# 351 labels, 9 stand beside run_command with no link to a file
+PASSWORD_LABEL_PATTERN = re.compile(
+    r"(?<![a-zа-яё])(?:pass(?:word|code)?|pwd|парол[ья]|contraseña|senha|mot de passe)"
+    r"(?:[^\S\n]{0,3}[:=–—]|[^\S\n]{1,3}-|-(?:(?=SECRET\{)|(?![a-zа-яё])))",
+    re.IGNORECASE,
+)
+
 FILE_HOST_GATE = (
     "mega.nz",
     "mediafire.com",
@@ -589,10 +722,24 @@ SHORTENER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Regexes for the field names of an identity document, one per field
-PASSPORT_FIELD_PATTERN = re.compile(r"паспорт", re.IGNORECASE)
+# Regexes for the field names of an identity document, one per field. Since
+# 6 December the passport and the birth date count only with a value behind
+# them: a page that names the document and gives none is not a page about a
+# person. The two rules went from 1,599 pages to 646 on the backup of 23
+# November.
+# The value is asked for in a look-ahead, (?=...), and is never part of the
+# match: what a rule matches is stored as its evidence, and a doxx hit keeps
+# the name of the field and nothing of the person
+# паспорт                : the field name
+# (?=[^\n]{0,30}?\d{2})  : and two digits within 30 characters on the same
+#                          line, as few characters as it takes to reach them
+PASSPORT_FIELD_PATTERN = re.compile(r"паспорт(?=[^\n]{0,30}?\d{2})", re.IGNORECASE)
 REGISTRATION_FIELD_PATTERN = re.compile(r"прописк", re.IGNORECASE)
-BIRTH_DATE_FIELD_PATTERN = re.compile(r"дата рождения", re.IGNORECASE)
+# дата рождения               : the field name
+# (?=\W{0,6}\d{1,2}[./\s-])  : then, past six characters of punctuation and
+#                               space at most, a day or a month: one or two
+#                               digits and a separator. A year alone is not one
+BIRTH_DATE_FIELD_PATTERN = re.compile(r"дата рождения(?=\W{0,6}\d{1,2}[./\s-])", re.IGNORECASE)
 ADDRESS_FIELD_PATTERN = re.compile(r"адрес проживания", re.IGNORECASE)
 
 # Regex for a Telegram invite link
@@ -630,6 +777,113 @@ CASINO_TERMS_GATE = (
 CASINO_TERMS_PATTERN = re.compile(
     r"casino|казино|1xbet|1win|vavada|букмекер|pin-?up", re.IGNORECASE
 )
+
+# Regex for one price in dollars, like $12.99 or $ 1,50
+# \$ ?           : the sign, and one space at most
+# \d{1,5}        : the dollars, five digits at most
+# [.,]\d{2}      : a point or a comma and the cents
+# (?!\d)         : and no third decimal: $1.999 is a rate, not a price
+# Every repeat is bounded, and nothing is read before the sign is found
+PRICE_PATTERN = re.compile(r"\$ ?\d{1,5}[.,]\d{2}(?!\d)")
+
+
+# Regex for a relative link to another Telegraph page, whole, like
+# /Some-Title-03-14-2: a page's path is its title, month and day, and a
+# counter when the title was taken that day
+# /[^/?#\s]{1,300}          : one path segment, the title
+# -(?:0[1-9]|1[0-2])        : the month
+# -(?:0[1-9]|[12]\d|3[01])  : the day
+# (?:-\d{1,7})?            : the counter
+# Every repeat is bounded, and is_page_link refuses a longer link unread
+PAGE_LINK_PATTERN = re.compile(
+    r"/[^/?#\s]{1,300}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:-\d{1,7})?"
+)
+# The longest link the pattern can match is 315 characters
+PAGE_LINK_MAX_CHARS = 320
+
+# The same page named in full has a scheme, an optional www. and this host
+# before the path and may end in a /: 338 characters at most
+TELEGRAPH_HOST = "telegra.ph"
+TELEGRAPH_LINK_MAX_CHARS = 340
+# What stands before the path then, lower-cased
+TELEGRAPH_PREFIXES = tuple(
+    scheme + www + TELEGRAPH_HOST for scheme in ("https://", "http://") for www in ("www.", "")
+)
+
+# Regex for a body that is one address of a Telegraph page and nothing else,
+# typed out and maybe never made a link
+# \A(?:https?://)?(?:www\.)? : from the start: the scheme and www., or neither
+# telegra\.ph/              : the host
+# [^\s/?#]{1,300}/?\Z       : one path segment, to the end of the body
+# Anchored at both ends, so a body that is anything else is left at once
+TELEGRAPH_HOP_PATTERN = re.compile(
+    r"\A(?:https?://)?(?:www\.)?telegra\.ph/[^\s/?#]{1,300}/?\Z", re.IGNORECASE
+)
+
+# Where a link to a Telegram channel, group, user or bot goes: one of these
+# hosts, a name under .t.me, or the app's own scheme
+TELEGRAM_HOSTS = frozenset(["t.me", "telegram.me", "telegram.dog"])
+TELEGRAM_NAME_SUFFIX = ".t.me"
+TELEGRAM_SCHEME = "tg:"
+
+# How the source of a web page starts, lower-cased
+SOURCE_STARTS = (
+    "<!doctype",
+    "<html",
+    "<?xml",
+    "<head",
+    "<body",
+    "<script",
+    "<div",
+    "<blockquote",
+    "<iframe",
+)
+# No start is longer than this, so no more of a body is lower-cased to look
+SOURCE_START_CHARS = max(len(start) for start in SOURCE_STARTS)
+# Regex for one tag of markup, opening or closing
+# <[A-Za-z/!]      : < and then a name, a / or a !, so "a < b" is not a tag
+# [^<>\n]{0,200}>  : the rest of the tag on the same line, 200 characters at most
+SOURCE_TAG_PATTERN = re.compile(r"<[A-Za-z/!][^<>\n]{0,200}>")
+# This many tags make a body page source (57 long texts on the backup), and
+# they are looked for in this much of it
+SOURCE_MIN_TAGS = 10
+SOURCE_SAMPLE_CHARS = 65536
+
+# opaque_body: a body that is one encoded run of bytes that are not text.
+# 363 pages on the backup of 23 November.
+# The whole run, all its pieces together, is at least this long
+OPAQUE_MIN_CHARS = 64
+# An encoder wraps a long run into lines of 60, 64 or 76 characters, or the
+# poster cuts it into chunks. Every piece but the last is at least this long,
+# so a sentence is never a run cut into pieces
+OPAQUE_MIN_PIECE = 60
+# How much of the first piece is decoded: a multiple of 4, which is the
+# number of base64 characters that make whole bytes
+OPAQUE_SAMPLE_CHARS = 4096
+# The same for base85, where 5 characters make whole bytes
+BASE85_SAMPLE_CHARS = 4000
+# Different characters the sample has to hold. A run of one letter decodes to
+# bytes that are not text as well: without this floor 139 pages of filler
+# are taken
+OPAQUE_MIN_SYMBOLS = 24
+# and for a hex run, whose alphabet has 16
+OPAQUE_MIN_HEX_SYMBOLS = 12
+# A token encoded twice: the run decodes to text, and that text is a run of
+# at least this many characters. 44 in the reference script, which gives no
+# reason for it
+OPAQUE_MIN_INNER_CHARS = 44
+# What redaction leaves where a secret was starts with this. A body that
+# holds one is the leaked_credentials rules' business
+HASHED_MARKER = "SECRET{"
+# Regex for a piece of base64, whole, in the standard or the URL-safe alphabet
+# One class and one repeat, then two = at most: one pass over any input
+BASE64_PIECE_PATTERN = re.compile(r"[A-Za-z0-9+/_-]+={0,2}")
+# Regex for a piece of hex, whole, in one case
+HEX_PIECE_PATTERN = re.compile(r"[0-9a-f]+|[0-9A-F]+")
+# Regex for a piece of base85, whole, in the alphabet of RFC 1924, which git
+# and Python's b85encode use. It has no quote, comma, dot, colon, slash or
+# square bracket, so JSON, a URL and most code are not in it
+BASE85_PIECE_PATTERN = re.compile(r"[0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]+")
 
 
 # The letters re.IGNORECASE takes for another letter and str.lower() does not
@@ -707,6 +961,11 @@ class Rule:
     in every match the rule can count: every match of the pattern, or every
     match its check lets through. A rule read from the table always has its
     gate as a tuple.
+
+    beside names other rules, and the rule counts only on a page where one
+    of them hit as well: a password behind a label is a sign of a download
+    only beside a link to the file it opens. A hit with none of them beside
+    it is dropped in apply_rules, so it is not stored either.
     """
 
     name: str
@@ -718,6 +977,7 @@ class Rule:
     category: str = "resolver"
     min_matches: int = 1
     gate: str | tuple[str, ...] | None = None
+    beside: tuple[str, ...] = ()
 
     def __post_init__(self):
         if self.gate is None:
@@ -932,6 +1192,328 @@ def decodes_to_text(s: str) -> bool:
     return False
 
 
+def is_page_link(href: str) -> bool:
+    """Function to check if a link is a relative link to another Telegraph page
+
+    Args:
+        href (str): one href of the page, as the poster wrote it
+
+    Returns:
+        bool: True for a path like /Some-Title-03-14-2 and nothing more
+    """
+    return len(href) <= PAGE_LINK_MAX_CHARS and PAGE_LINK_PATTERN.fullmatch(href) is not None
+
+
+def is_telegraph_link(href: str) -> bool:
+    """Function to check if a link goes to another Telegraph page, however it is written
+
+    The relative path is_page_link takes, or the same path behind http:// or
+    https://, an optional www. and telegra.ph. A / at the end is allowed.
+
+    Args:
+        href (str): one href of the page
+
+    Returns:
+        bool: True if the link names a Telegraph page
+    """
+    if is_page_link(href):
+        return True
+    if len(href) > TELEGRAPH_LINK_MAX_CHARS:
+        return False
+    for prefix in TELEGRAPH_PREFIXES:
+        if href[: len(prefix)].lower() == prefix:
+            return is_page_link(href[len(prefix) :].rstrip("/"))
+    return False
+
+
+def is_telegram_link(href: str) -> bool:
+    """Function to check if a link goes to Telegram: a channel, a group, a user or a bot
+
+    The host decides, not the words: https://example.com/t.me/x and
+    https://t.me.example.com/ go somewhere else. A link with no scheme, as
+    t.me/x is often written, is read as a host and a path. No pattern is run
+    over the link.
+
+    Args:
+        href (str): one href of the page
+
+    Returns:
+        bool: True for a link to t.me, telegram.me, telegram.dog, a name
+            under .t.me, or one in the tg: scheme
+    """
+    lowered = href.strip().lower()
+    if lowered.startswith(TELEGRAM_SCHEME):
+        return True
+    for scheme in ("https://", "http://", "//"):
+        if lowered.startswith(scheme):
+            lowered = lowered[len(scheme) :]
+            break
+    else:
+        # Another scheme, or a path on Telegraph itself
+        if "://" in lowered or lowered.startswith("/"):
+            return False
+    host = lowered
+    # A browser reads a backslash as a slash, so it ends the host as well:
+    # https://shop.example.com\.t.me/ goes to the shop
+    for end in "/?#\\":
+        host = host.partition(end)[0]
+    host = host.removeprefix("www.")
+    return host in TELEGRAM_HOSTS or host.endswith(TELEGRAM_NAME_SUFFIX)
+
+
+def link_host(url: str) -> str:
+    """The site a link with a scheme goes to, lower-cased
+
+    Args:
+        url (str): one href of the page
+
+    Returns:
+        str: what stands between the // and the path, or "" when there is
+            none or the link cannot be read
+    """
+    try:
+        return urlsplit(url).netloc.lower()
+    except ValueError:
+        return ""
+
+
+def goes_to_telegraph(url: str) -> bool:
+    """Function to check if a link with a scheme goes to Telegraph, whatever it names there
+
+    is_telegraph_link asks for a page's path. This asks only for the site,
+    so a picture, a page with a query and the front page count as well.
+
+    Args:
+        url (str): one href of the page
+
+    Returns:
+        bool: True if the site is telegra.ph or a name under it
+    """
+    host = link_host(url)
+    return host == TELEGRAPH_HOST or host.endswith("." + TELEGRAPH_HOST)
+
+
+def numeric_query_values(url: str) -> int:
+    """How many values in a link's query are a number and nothing else
+
+    A redirect that pays for clicks carries its ids this way:
+    https://track[.]example[.]com/?a=12&c=34&o=56 has three.
+
+    Args:
+        url (str): one href of the page
+
+    Returns:
+        int: the count; 0 for a link over STUB_MAX_URL_CHARS or one that
+            cannot be read
+    """
+    if len(url) > STUB_MAX_URL_CHARS:
+        return 0
+    try:
+        pairs = parse_qsl(urlsplit(url).query)
+    except ValueError:
+        return 0
+    # isdigit alone also takes the digits of other scripts
+    return sum(1 for _name, value in pairs if value.isascii() and value.isdigit())
+
+
+def encoded_share(body: str) -> float:
+    """The share of a body that sits in long unbroken ASCII runs
+
+    Prose has spaces. A piece of ENCODED_RUN_CHARS or more with none in it
+    is a key, a token or an encoded file.
+
+    Args:
+        body (str): the body text from body_of
+
+    Returns:
+        float: from 0.0 to 1.0; 0.0 for an empty body
+    """
+    if not body:
+        return 0.0
+    in_runs = sum(
+        len(piece) for piece in body.split() if len(piece) >= ENCODED_RUN_CHARS and piece.isascii()
+    )
+    return in_runs / len(body)
+
+
+def is_listing(body: str) -> bool:
+    """Function to check if a body is a pasted listing: many lines, most of them short
+
+    Search results, a table of addresses, a directory. A line is measured
+    without the whitespace around it, and an empty line is not counted.
+
+    Args:
+        body (str): the body text from body_of
+
+    Returns:
+        bool: True for LISTING_MIN_LINES lines or more of which
+            LISTING_SHORT_PERCENT in a hundred are under
+            LISTING_SHORT_LINE_CHARS characters
+    """
+    lengths = [len(line.strip()) for line in body.split("\n")]
+    lines = sum(1 for length in lengths if length > 0)
+    short = sum(1 for length in lengths if 0 < length < LISTING_SHORT_LINE_CHARS)
+    return lines >= LISTING_MIN_LINES and short * 100 >= LISTING_SHORT_PERCENT * lines
+
+
+def is_page_source(body: str) -> bool:
+    """Function to check if a body is the source of a web page and not its text
+
+    Args:
+        body (str): the body text from body_of
+
+    Returns:
+        bool: True if the body starts the way page source does, or holds
+            SOURCE_MIN_TAGS tags in its first SOURCE_SAMPLE_CHARS characters
+    """
+    stripped = body.strip()
+    if stripped[:SOURCE_START_CHARS].lower().startswith(SOURCE_STARTS):
+        return True
+    tags = SOURCE_TAG_PATTERN.finditer(stripped[:SOURCE_SAMPLE_CHARS])
+    # No more of them are looked for than the count asks for
+    return len(list(itertools.islice(tags, SOURCE_MIN_TAGS))) == SOURCE_MIN_TAGS
+
+
+def is_account_sheet(body: str) -> bool:
+    """Function to check if a body lists accounts: passwords behind labels, or hashed secrets
+
+    Args:
+        body (str): the body text from body_of
+
+    Returns:
+        bool: True if the body holds ACCOUNT_SHEET_MIN_LABELS password
+            labels, or as many hashed secrets as some_secrets counts
+    """
+    lowered = fold(body)
+    if any(gate in lowered for gate in PASSWORD_LABEL_GATE):
+        labels = PASSWORD_LABEL_PATTERN.finditer(body)
+        # No more of them are looked for than the count asks for
+        if len(list(itertools.islice(labels, ACCOUNT_SHEET_MIN_LABELS))) == ACCOUNT_SHEET_MIN_LABELS:
+            return True
+    if HASHED_MARKER not in body:
+        return False
+    secrets = (m for m in HASHED_SECRET_PATTERN.finditer(body) if counted_secret(m.group(0)))
+    return len(list(itertools.islice(secrets, SOME_SECRETS_MIN_MATCHES))) == SOME_SECRETS_MIN_MATCHES
+
+
+def reads_as_text(raw: bytes) -> bool:
+    """Function to check if bytes are text: UTF-8 with no control byte but tab and the line ends
+
+    The bytes may be the start of something longer, so a character cut off
+    at the end does not count against them.
+    """
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(raw, final=False)
+    except UnicodeDecodeError:
+        return False
+    return not any((ord(c) < 32 and c not in "\t\n\r") or ord(c) == 127 for c in text)
+
+
+def _decode_sample(piece: str) -> tuple[str, bytes | None]:
+    """The encoding of a piece of hex or base64 and the bytes its start stands for
+
+    Returns:
+        tuple[str, bytes | None]: "hex" or "base64", and the bytes of the
+            first OPAQUE_SAMPLE_CHARS characters, None if they do not decode
+    """
+    sample = piece[:OPAQUE_SAMPLE_CHARS]
+    if HEX_PIECE_PATTERN.fullmatch(piece) and len(piece) % 2 == 0:
+        return "hex", bytes.fromhex(sample)
+    token = sample.rstrip("=").translate(URLSAFE_TO_STANDARD)
+    if len(piece) > OPAQUE_SAMPLE_CHARS:
+        # The sample stops mid-run: keep whole groups of four
+        token = token[: len(token) - len(token) % 4]
+    token += "=" * (-len(token) % 4)
+    try:
+        return "base64", base64.b64decode(token, validate=True)
+    except (binascii.Error, ValueError):
+        return "base64", None
+
+
+def _has_digit_and_both_cases(run: str) -> bool:
+    """Whether a base64 run has a digit, a capital and a small letter in it
+
+    Encoded bytes do: 64 characters of them lack a digit about once in
+    50,000 runs. Letters typed with a flat hand and a long camel-case name
+    are in the base64 alphabet too, decode to bytes that are not text, and
+    have no digit or only one case. None of the 140 base64 bodies the rule
+    takes on the backup of 23 November fails this.
+    """
+    return (
+        any(ch.isdigit() for ch in run)
+        and any(ch.isupper() for ch in run)
+        and any(ch.islower() for ch in run)
+    )
+
+
+def _decode_base85_sample(piece: str) -> bytes | None:
+    """The bytes the first BASE85_SAMPLE_CHARS characters of a base85 piece stand for"""
+    sample = piece[:BASE85_SAMPLE_CHARS]
+    if len(piece) > BASE85_SAMPLE_CHARS:
+        sample = sample[: len(sample) - len(sample) % 5]
+    try:
+        return base64.b85decode(sample)
+    except ValueError:
+        return None
+
+
+def opaque_encoding(body: str) -> str | None:
+    """The encoding of a body that is one encoded run of bytes that are not text
+
+    The stripped body is ASCII, holds no hashed secret, and is one run in
+    one alphabet (hex, base64 or base85), or such a run wrapped into pieces
+    of OPAQUE_MIN_PIECE or more. The start of it decodes to bytes that are
+    not text, or to text that is itself one base64 run of such bytes: a
+    token encoded twice. An inner run of hex is not taken: it has 16
+    different characters at most and OPAQUE_MIN_SYMBOLS are asked of it. An
+    encoded sentence, a run of one letter and a long word are none of this.
+    encoded_body is the rule for a token that decodes to text.
+
+    Args:
+        body (str): the body text from body_of
+
+    Returns:
+        str | None: "hex", "base64" or "base85", the encoding of the run as
+            it stands on the page; None for any other body
+    """
+    stripped = body.strip()
+    if len(stripped) < OPAQUE_MIN_CHARS or not stripped.isascii() or HASHED_MARKER in stripped:
+        return None
+    pieces = stripped.split()
+    if len(pieces) > 1 and min(len(piece) for piece in pieces[:-1]) < OPAQUE_MIN_PIECE:
+        return None
+    if sum(len(piece) for piece in pieces) < OPAQUE_MIN_CHARS:
+        return None
+    first = pieces[0]
+    if all(BASE64_PIECE_PATTERN.fullmatch(piece) for piece in pieces):
+        encoding, raw = _decode_sample(first)
+    elif all(BASE85_PIECE_PATTERN.fullmatch(piece) for piece in pieces):
+        encoding, raw = "base85", _decode_base85_sample(first)
+    else:
+        return None
+    if not raw:
+        return None
+    sample = first[:OPAQUE_SAMPLE_CHARS]
+    needed = OPAQUE_MIN_HEX_SYMBOLS if encoding == "hex" else OPAQUE_MIN_SYMBOLS
+    in_base64 = encoding == "base64"
+    if reads_as_text(raw):
+        # Text. It is still opaque when that text is one more encoded run
+        inner = raw.decode("utf-8", "ignore").strip()
+        if len(inner) < OPAQUE_MIN_INNER_CHARS or not inner.isascii():
+            return None
+        if BASE64_PIECE_PATTERN.fullmatch(inner) is None:
+            return None
+        _inner_encoding, inner_raw = _decode_sample(inner)
+        if inner_raw is None or reads_as_text(inner_raw):
+            return None
+        sample = inner
+        needed = OPAQUE_MIN_SYMBOLS
+        in_base64 = True
+    if in_base64 and not _has_digit_and_both_cases(sample):
+        return None
+    return encoding if len(set(sample)) >= needed else None
+
+
 RULES: tuple[Rule, ...] = (
     # ----------------------------------------------------------------------
     # resolver: the known actor's shapes. These eleven rules and their
@@ -1099,6 +1681,17 @@ RULES: tuple[Rule, ...] = (
         gate="://",
     ),
     # ----------------------------------------------------------------------
+    # encoded_blob
+    # ----------------------------------------------------------------------
+    Rule(
+        "opaque_body",
+        4,
+        "computed",
+        None,
+        "Matches pages whose whole body is one run of hex, base64 or base85, 64 characters or more, in one piece or wrapped into lines, that decodes to bytes which are not text. What the bytes are is not known. A run that decodes to text is encoded_body's, and a run of one letter is filler",
+        category="encoded_blob",
+    ),
+    # ----------------------------------------------------------------------
     # leaked_credentials
     # ----------------------------------------------------------------------
     Rule(
@@ -1116,7 +1709,7 @@ RULES: tuple[Rule, ...] = (
         4,
         "body",
         HASHED_SECRET_PATTERN,
-        "Matches pages where redaction hashed ten or more secrets. Proxy user ids are not counted, and neither is a secret behind a bare word and a colon, which is how a movie-link page's Size:400MB is hashed",
+        "Matches pages where redaction hashed ten or more secrets. Proxy user ids are not counted, and neither is a secret behind a bare word and a colon, which is how a movie-link page's Size:400MB is hashed, nor a hashed id that is a segment of a link's path, which token_in_path counts",
         check=counted_secret,
         category="leaked_credentials",
         min_matches=10,
@@ -1130,7 +1723,7 @@ RULES: tuple[Rule, ...] = (
         "Matches pages where redaction hashed three or more secrets, counted the same way as many_secrets",
         check=counted_secret,
         category="leaked_credentials",
-        min_matches=3,
+        min_matches=SOME_SECRETS_MIN_MATCHES,
         gate="secret{",
     ),
     Rule(
@@ -1141,6 +1734,15 @@ RULES: tuple[Rule, ...] = (
         "Matches Telegram session exports, which start with WARNING_BANNER",
         category="leaked_credentials",
         gate="warning_banner",
+    ),
+    Rule(
+        "session_token_json",
+        4,
+        "page",
+        SESSION_TOKEN_JSON_PATTERN,
+        'Matches pages with a session or API token as a JSON value: "access_token", "session_token", "refresh_token" or "id_token", with or without the underscore, over a value that redaction hashed or a JWT left in clear. An exported login that telegram_session does not know',
+        category="leaked_credentials",
+        gate=SESSION_TOKEN_GATE,
     ),
     Rule(
         "telegram_api_pair",
@@ -1247,6 +1849,16 @@ RULES: tuple[Rule, ...] = (
         gate=RUN_COMMAND_GATE,
     ),
     Rule(
+        "password_label",
+        3,
+        "page",
+        PASSWORD_LABEL_PATTERN,
+        "Matches pages that give a password behind a label, like Password: or пароль -, in English, Russian, Spanish, Portuguese or French, beside a link to a file: a file host, an archive or something that runs. The password opens the file, so without such a link the rule does not count; a command to run and a password are a guide or an install log (9 pages on the backup of 23 November, and neither of the 2 that were read offered a download). A hyphen between the word and a letter, as in pass-through, is not a label",
+        category="malware_delivery",
+        gate=PASSWORD_LABEL_GATE,
+        beside=("file_host_link", "archive_link", "executable_link"),
+    ),
+    Rule(
         "archive_link",
         2,
         "page",
@@ -1307,6 +1919,17 @@ RULES: tuple[Rule, ...] = (
         category="crypto_lure",
         gate=DRAINER_TERMS_GATE,
     ),
+    # 105 pages on the backup of 23 November, 60 of them newly crypto_lure
+    Rule(
+        "drainer_terms_repeated",
+        1,
+        "body",
+        DRAINER_TERMS_PATTERN,
+        "Matches pages whose body uses the words of drainer_terms three times or more. One point, which with drainer_terms makes a label of a lure that shows no wallet address",
+        category="crypto_lure",
+        min_matches=3,
+        gate=DRAINER_TERMS_GATE,
+    ),
     Rule(
         "wallet_address",
         2,
@@ -1354,7 +1977,7 @@ RULES: tuple[Rule, ...] = (
         2,
         "page",
         PASSPORT_FIELD_PATTERN,
-        "Matches pages with a passport field. Counted, never excerpted",
+        "Matches pages with a passport field and a value behind it: two digits within 30 characters on the same line. Counted, never excerpted",
         category="doxx",
         gate="паспорт",
     ),
@@ -1372,7 +1995,7 @@ RULES: tuple[Rule, ...] = (
         2,
         "page",
         BIRTH_DATE_FIELD_PATTERN,
-        "Matches pages with a date-of-birth field. Counted, never excerpted",
+        "Matches pages with a date-of-birth field and a day or a month behind it. Counted, never excerpted",
         category="doxx",
         gate="дата рождения",
     ),
@@ -1424,6 +2047,33 @@ RULES: tuple[Rule, ...] = (
         category="telegram_funnel",
         gate=ADULT_AD_TERMS_GATE,
     ),
+    Rule(
+        "telegram_only_links",
+        2,
+        "computed",
+        None,
+        "Matches pages of 1,000 characters or less whose every link goes to Telegram: t[.]me, telegram[.]me, telegram[.]dog or tg:. It reads the address behind the words, so it sees an advert whose text names no channel. Two points: with an invite or a bot link it is a label, and a page that shares one plain channel link is not",
+        category="telegram_funnel",
+    ),
+    # ----------------------------------------------------------------------
+    # telegraph_funnel: a page that leads on to other Telegraph pages
+    # ----------------------------------------------------------------------
+    Rule(
+        "telegraph_link_chain",
+        4,
+        "computed",
+        None,
+        "Matches pages with ten or more links to other Telegraph pages, like /Some-Title-03-14-2, that are at least half of all their links: one page of a chain that hands the reader on. Judged by the link targets alone",
+        category="telegraph_funnel",
+    ),
+    Rule(
+        "telegraph_hop",
+        4,
+        "computed",
+        None,
+        "Matches pages that are one step to another Telegraph page: one to nine links, every one to a Telegraph page, over a body of 200 characters or less, or a body that is one telegra[.]ph address and nothing else",
+        category="telegraph_funnel",
+    ),
     # ----------------------------------------------------------------------
     # seo_spam
     # ----------------------------------------------------------------------
@@ -1445,6 +2095,48 @@ RULES: tuple[Rule, ...] = (
         category="seo_spam",
         gate=CASINO_TERMS_GATE,
     ),
+    Rule(
+        "price_list",
+        4,
+        "body",
+        PRICE_PATTERN,
+        "Matches pages whose body holds ten or more prices in dollars, like $12.99: a shop's listing put up for search engines",
+        category="seo_spam",
+        min_matches=PRICE_LIST_MIN_PRICES,
+        gate="$",
+    ),
+    Rule(
+        "price_list_repeated_link",
+        4,
+        "computed",
+        None,
+        "Matches pages with five or more such prices and one link out that is there five times or more: the same listing cut short, with the shop's address behind every product",
+        category="seo_spam",
+    ),
+    Rule(
+        "link_farm",
+        4,
+        "computed",
+        None,
+        "Matches pages with 40 or more different links out to 10 or more sites: ebook and download dumps. Not when half of the links or more sit in list items, which is how a reference list is written",
+        category="seo_spam",
+    ),
+    Rule(
+        "link_list_body",
+        4,
+        "computed",
+        None,
+        "Matches pages whose body is nothing but links: 20 or more different links out, on any number of sites, their addresses 70% of the body or more, and under half of them in list items",
+        category="seo_spam",
+    ),
+    Rule(
+        "affiliate_stub",
+        4,
+        "computed",
+        None,
+        "Matches pages with a body under 20 characters over one link out whose query carries three or more plain numbers, like https://track[.]example[.]com/?a=12&c=34&o=56: a redirect that counts clicks, which empty_body alone would call a placeholder",
+        category="seo_spam",
+    ),
     # ----------------------------------------------------------------------
     # placeholder
     # ----------------------------------------------------------------------
@@ -1464,7 +2156,7 @@ RULES: tuple[Rule, ...] = (
         4,
         "computed",
         None,
-        "Matches pages with over 3,000 characters of text and no link: stories, essays, news reposts",
+        "Matches pages with over 750 characters of text and no link out: stories, essays, news reposts. A picture is not a link and neither is a relative link to another Telegraph page, like /Some-Title-03-14-2, which is how a chapter names the next. Not an encoded body (half of it or more in unbroken runs of 200 characters), not a pasted listing (50 lines or more, four in five under 30 characters) and not the source of a web page",
         category="prose",
     ),
 )
@@ -1551,7 +2243,11 @@ def apply_rules(
                 matches += 1
         if evidence is not None and matches >= rule.min_matches:
             hits.append(Hit(rule, evidence, matches))
-    return hits
+    # A rule with beside counts only next to one of the rules it names. The
+    # names are taken before anything is dropped, so the order of the table
+    # does not matter
+    fired = {hit.rule.name for hit in hits}
+    return [hit for hit in hits if not hit.rule.beside or fired.intersection(hit.rule.beside)]
 
 
 def category_scores(hits: list[Hit]) -> dict[str, int]:
@@ -1638,6 +2334,8 @@ def render_table(rules=RULES) -> str:
     for rule in rules:
         pattern = _pattern_cell(rule)
         check = f" + `{rule.check.__name__}`" if rule.check is not None else ""
+        if rule.beside:
+            check += " beside " + " or ".join(f"`{name}`" for name in rule.beside)
         lines.append(
             f"| `{rule.name}` | {rule.weight:+d} | {rule.where} | {pattern}{check} | {rule.exists_for} |"
         )
