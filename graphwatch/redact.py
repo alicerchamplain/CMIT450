@@ -85,11 +85,96 @@ NEWLINE_PASSWORD_PATTERN = re.compile(
 # (?!/)                   : negative lookahead, the password cannot start with /, which rejects https://
 # (?![^\s:]+://)          : negative lookahead, the password cannot be a URL's scheme, which
 #                           rejects link:https://site, where https is not anybody's password
-# (?=[^\s:]*\D)           : positive lookahead, the password must contain a non-digit, which rejects host:8080
+# (?=[^\s:]*\D)           : positive lookahead, a non-digit comes in the password or right after it.
+#                           That rejects host:8080 at the end of the text only: the space or the
+#                           colon after a port is a non-digit too, so there the port is matched
 # ([^\s:]+)               : group 3, the password up to the next whitespace or colon
+#
+# Not every match is hashed. The pattern finds any word, a colon and what follows it, and most
+# of that is ordinary text. _hash_bare_login leaves a match as it is when its password has
+# fewer than BARE_PASSWORD_MIN_ASCII ASCII letters and digits, or when its login is one of
+# BARE_LOGIN_LABEL_WORDS or BARE_LOGIN_ADMINA_SPELLINGS and its password is the kind such a
+# word was found with. That is decided there and not here, so the pattern still matches
+# the same text in the same places.
 BARE_LOGIN_PASSWORD_PATTERN = re.compile(
     r"(?<![\w.+-])(?:(?<![@/:])|[\w.-]*\+)(?=[\d_.+-]*[^\W\d_])"
     r"([\w.+-]+)(:)(?!/)(?![^\s:]+://)(?=[^\s:]*\D)([^\s:]+)"
+)
+
+# What the bare login pattern matches is mostly not a login. The redaction as it stood on
+# 5 December 2026 was run over the backup of 4 November, which was stored before the pattern
+# existed, and counted on 6 December: 104,017 hashes on 27,593 pages. In 76,362 of them
+# (73.4%) the "password" had no ASCII letter or digit in it at all. It was a dash, an emoji
+# or a word in another script: link:—, жанр:драма, a sentence that ends with a colon and a
+# check mark.
+#
+# The count made two guesses at what a password looks like, and the comments below go by
+# them. The loose guess: printable ASCII, six or more characters, a letter and a digit, no
+# slash and no dot. The strict guess: 8 to 32 letters, digits and the symbols a password
+# form asks for, with a small letter, a digit, and a capital or a symbol, and not a colour
+# such as #1a2b3c. A page that looks like a dump of logins is one with three or more hashes
+# that fit the loose guess or are a whole line of printable ASCII.
+#
+# [A-Za-z0-9] : one ASCII letter or digit. Not \w and not str.isalnum(), which count the
+#               letters and digits of every script
+ASCII_LETTER_OR_DIGIT_PATTERN = re.compile(r"[A-Za-z0-9]")
+
+# A bare password with fewer ASCII letters and digits than this is left in clear. Three and
+# not one, because a value with one or two is nearly always ordinary text as well (2,448
+# more hashes), and none of them looked like a password by either guess.
+# The cost: a real password with at most two ASCII letters and digits in it is not hashed
+# behind a bare login, however long it is and whatever the login. That is one that short
+# (sa:sa), one written in another script (admin:йцукен) and one made of symbols only
+# (root:!@#$%^&*). Behind an email or a password label it still is.
+BARE_PASSWORD_MIN_ASCII = 3
+
+# Words that are a label and not a login, compared in lower case with the whole login.
+# After the check above four words stood in front of 17,088 of the 25,207 hashes that were
+# left, in the same count. Each was the same few values said again and again, which is what
+# a template does and a list of logins does not:
+#   word                     hashes    pages   different values
+#   возраст ("age")           5,010    5,004   8, every one opening with a digit
+#   vip                       4,140    2,070   2, both opening with a digit
+#   title                       488      487   4
+#   админа ("the admin's")    7,450    7,450   1, opening with @ (BARE_LOGIN_ADMINA_SPELLINGS)
+# With these checks 8,119 of the 104,017 are still hashed, on 1,919 pages.
+#
+# What qualifies a word: it stands in front of hundreds of hashes on hundreds of pages, not
+# one of its values looked like a password, and none of them was on a page that looked like
+# a dump of logins. The next words that stand on twenty or more pages (spotify, re, urn)
+# would have added 880 between them, under 1% of the 104,017, and after those come color,
+# width and height, whose values do start to look like passwords.
+#
+# Never add a word that a person logs in with, whatever a count says: admin, administrator,
+# root, user, login, pass, password, guest, test, support, info, mail, ftp, ssh, or the
+# Russian админ, администратор, логин, пользователь, юзер, пароль.
+BARE_LOGIN_LABEL_WORDS = frozenset(["возраст", "vip", "title"])
+
+# A label word only spares a value that does not look like a password. A value this long or
+# longer with both an ASCII letter and an ASCII digit in it is hashed whatever the word:
+# vip:1080p and title:Episode are left alone, vip:Secret99 is hashed. That is the loose
+# guess with only its length, its letter and its digit kept, so it takes in more, and
+# still not one of the values counted behind the three words was that long with both.
+# The cost: behind a login that is exactly a label word, a password with no ASCII letter
+# in it (vip:12345678), one with no ASCII digit (vip:hunter, title:Pass!word) or one
+# shorter than this (vip:ab12) is left in clear.
+BARE_LABEL_PASSWORD_MIN_LENGTH = 6
+
+# админа ("the admin's"), in the four spellings found. They look the same on screen: the
+# first and the last letter are each the Cyrillic а (U+0430) or the Latin a (U+0061), so
+# those two letters are written as escapes and the дмин between them as it is.
+#
+# This word is a label only in front of a Telegram name. Every one of the 7,450 values
+# counted opened with @, and "пароль админа:Qwerty123" is how Russian writes "the admin's
+# password", so a value that does not open with @ is hashed like any other.
+# The cost: a password that opens with @ is left in clear behind this word.
+BARE_LOGIN_ADMINA_SPELLINGS = frozenset(
+    [
+        "\u0430дмин\u0430",  # Cyrillic first, Cyrillic last
+        "\u0061дмин\u0430",  # Latin first, Cyrillic last
+        "\u0430дмин\u0061",  # Cyrillic first, Latin last
+        "\u0061дмин\u0061",  # Latin first, Latin last
+    ]
 )
 
 # \b                                : word boundary, so it doesn't start mid-credit card
@@ -391,6 +476,13 @@ def redact_text(
 ) -> str:
     """Redacts text strings using known secret patterns
 
+    The bare login:password pattern is the broadest of them and matches
+    ordinary text as well, so not every match of it is hashed: a password
+    with fewer than BARE_PASSWORD_MIN_ASCII ASCII letters and digits is left
+    in clear. So is one whose login is one of BARE_LOGIN_LABEL_WORDS, unless
+    it looks like a password, and one that opens with @ behind one of
+    BARE_LOGIN_ADMINA_SPELLINGS.
+
     Args:
         s (str): text string to redact
         key (bytes): The hmac key for redactions
@@ -443,12 +535,34 @@ def redact_text(
         return m.group(1) + m.group(2) + hash_secret(m.group(3), key)
 
     def _hash_bare_login(m: re.Match) -> str:
-        if m.group(3).startswith(MARKER):
+        login, password = m.group(1), m.group(3)
+        if password.startswith(MARKER):
+            return m.group(0)
+        # A dash, an emoji or a word in another script after the colon is
+        # ordinary text: link:— or a sentence that ends with a check mark
+        found = ASCII_LETTER_OR_DIGIT_PATTERN.findall(password)
+        if len(found) < BARE_PASSWORD_MIN_ASCII:
+            return m.group(0)
+        # The whole login has to be the label word: vip:1080p is left alone,
+        # vipuser:1080p and vip1:1080p are hashed
+        word = login.lower()
+        if word in BARE_LOGIN_LABEL_WORDS:
+            # found holds ASCII letters and digits only, so isalpha and
+            # isdigit cannot count the ones of another script here
+            has_letter = any(ch.isalpha() for ch in found)
+            has_digit = any(ch.isdigit() for ch in found)
+            long_enough = len(password) >= BARE_LABEL_PASSWORD_MIN_LENGTH
+            # vip:Secret99 looks like a password and goes on to be hashed
+            if not (long_enough and has_letter and has_digit):
+                return m.group(0)
+        # "The admin's" is a label in front of a Telegram name, @name. In
+        # front of anything else it can be "пароль админа:Qwerty123"
+        if word in BARE_LOGIN_ADMINA_SPELLINGS and password.startswith("@"):
             return m.group(0)
         # Everything before the password is kept as it is, the part of the
         # run that was skipped to reach the login included
         kept = m.group(0)[: m.start(3) - m.start()]
-        return kept + hash_secret(m.group(3), key)
+        return kept + hash_secret(password, key)
 
     def _hash_email_password(m: re.Match) -> str:
         if m.group(2).startswith(MARKER):
@@ -611,6 +725,12 @@ def redact_page(page: dict, key: bytes) -> dict:
             if token[position:]:
                 pieces.append(hash_secret(token[position:], key))
             out = m.group(1) + "".join(pieces) + m.group(3)
+            # Hashing the token can uncover something behind it. In
+            # "8 4111 1111 1111 1111" the token 8 and the card number were
+            # one run of digits that is no card; with the 8 hashed the
+            # card number stands alone. A second redaction of the stored
+            # page would find it, so the patterns are run again now
+            out = redact_text(out, key, session)
 
         # The label is looked for in the node as it will be stored, not as
         # it came: a stored copy only has the redacted text to go by, and it

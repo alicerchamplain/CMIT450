@@ -142,6 +142,43 @@ def test_storage_keys_with_one_two_or_three_fields_or_none(s, keys):
 # email:password, and the bare login:password of the 2026-11-05 shape pass
 # (plan/reports/shape-notes-2026-11-05.md). Only the password is hashed.
 
+# Words a person logs in with. None of them may ever be put on redact.py's
+# lists of label words (BARE_LOGIN_LABEL_WORDS, BARE_LOGIN_ADMINA_SPELLINGS),
+# whatever a count of pages says.
+NEVER_A_LABEL = [
+    "admin",
+    "administrator",
+    "root",
+    "user",
+    "login",
+    "pass",
+    "password",
+    "guest",
+    "test",
+    "support",
+    "info",
+    "mail",
+    "ftp",
+    "ssh",
+    "админ",
+    "администратор",
+    "логин",
+    "пользователь",
+    "юзер",
+    "пароль",
+]
+
+# админа ("the admin's") as it was found, in four spellings that look the same
+# on screen: the first and the last letter are each Cyrillic (U+0430) or Latin
+# (U+0061). Those two letters are written as escapes, so that each line can be
+# told from the next.
+ADMINA_SPELLINGS = [
+    "\u0430дмин\u0430",  # Cyrillic first, Cyrillic last
+    "\u0061дмин\u0430",  # Latin first, Cyrillic last
+    "\u0430дмин\u0061",  # Cyrillic first, Latin last
+    "\u0061дмин\u0061",  # Latin first, Latin last
+]
+
 
 @pytest.mark.parametrize(
     "s, password",
@@ -154,6 +191,63 @@ def test_storage_keys_with_one_two_or_three_fields_or_none(s, keys):
         ("admin:hunter2 https://d.example/login", "hunter2"),  # the link after it is not part of it
         ("admin:hunter2:https://d.example/login", "hunter2"),
         ("http://example.org and bob:pw1@x", "pw1@x"),  # the link before it is not its login
+        # Since 6 December a bare pair that is ordinary text is left alone (the
+        # rows of test_a_bare_pair_that_is_ordinary_text_is_left_alone). From
+        # here down: what that must never reach.
+        ("root:toor", "toor"),  # a line on its own
+        ("user123:Passw0rd!", "Passw0rd!"),
+        ("admin:hunter2\nroot:hunter2\nuser123:hunter2", "hunter2"),  # and a list of them
+        ("Root:Toor1", "Toor1"),  # in any case; every word of NEVER_A_LABEL is below in capitals
+        ("иван:Qwerty123", "Qwerty123"),  # a login in another script
+        ("ab:x12", "x12"),  # three ASCII letters and digits, the fewest that are hashed
+        ("olga:Ключ123", "Ключ123"),  # a password in another script with three digits in it
+        ("tom:Jerry2024✅", "Jerry2024✅"),  # a check mark right behind the password
+        ("anna:«Karenina1877»", "«Karenina1877»"),  # quote marks around it
+        ("neo:@Matrix99", "@Matrix99"),  # opening with @, as every value behind админа did
+        # The count is of capitals, small letters and digits alike, and of
+        # every one of them, not of the different ones
+        ("root:QWERTY", "QWERTY"),
+        ("bob:a00", "a00"),
+        ("guest:aaaa", "aaaa"),
+        # A login that only begins or ends like a label word is a login. Each
+        # value is one its label word would spare, so it is the login that
+        # gets it hashed
+        ("linker:abc12345", "abc12345"),
+        ("vipuser:1080p", "1080p"),
+        ("vip1:1080p", "1080p"),
+        ("my.vip:1080p", "1080p"),
+        (".vip:1080p", "1080p"),  # punctuation in front is part of the login
+        ("\uff36\uff29\uff30:1080p", "1080p"),  # VIP in fullwidth letters is not the word
+        ("titleist:golfing", "golfing"),
+        ("subtitle:golfing", "golfing"),
+        ("возраста:18-25лет", "18-25лет"),
+        (f"{ADMINA_SPELLINGS[0]}1:@nickname", "@nickname"),
+        (f"my.{ADMINA_SPELLINGS[0]}:@nickname", "@nickname"),
+        ("админ:@nickname", "@nickname"),  # админа without its ending is the login "admin"
+        # A label word where the password stands is a password
+        ("bob:title", "title"),
+        ("root:vip", "vip"),
+        # A label word does not spare a value that looks like a password: six
+        # or more characters with an ASCII letter and an ASCII digit in them
+        ("vip:Secret99", "Secret99"),
+        ("VIP:abc123", "abc123"),  # six, the fewest
+        ("title:Episode12", "Episode12"),
+        ("title:P@$$w0rd", "P@$$w0rd"),  # the six are characters of any kind: only five here are letters or digits
+        ("возраст:Qwerty123", "Qwerty123"),
+        ("vip:@Secret99", "@Secret99"),  # an @ in front spares a value behind админа only
+        ("alice:Builder22\nvip:Builder22\ncarol:Builder22", "Builder22"),  # in the middle of a list
+        # админа is a label only in front of a Telegram name, @name. In front
+        # of anything else it can be "the admin's password"
+        *[(f"пароль {spelling}:Qwerty123", "Qwerty123") for spelling in ADMINA_SPELLINGS],
+        (f"{ADMINA_SPELLINGS[0]}:qwerty", "qwerty"),  # letters only, which the other label words spare
+        (f"{ADMINA_SPELLINGS[0].upper()}:Qwerty@123", "Qwerty@123"),  # an @ further in is not a name
+        # Every word of NEVER_A_LABEL, and the words that were counted and left
+        # off the lists on purpose. The password is one that a word on either
+        # list would spare, letters only and opening with @, so a word put on
+        # a list by mistake fails here
+        *[(f"{word}:@letmein", "@letmein") for word in NEVER_A_LABEL],
+        *[(f"{word.upper()}:@letmein", "@letmein") for word in NEVER_A_LABEL],
+        *[(f"{word}:@letmein", "@letmein") for word in ["link", "https", "color", "width", "height"]],
     ],
 )
 def test_the_password_of_a_login_and_password_pair_is_hashed(s, password):
@@ -640,6 +734,10 @@ def test_a_url_login_of_either_new_shape_is_hashed_in_a_link_target_and_only_onc
         ("//PX-1.Example-Host.ORG:8080:bob:hunter2pw", "hunter2pw"),  # a name, in any case, with hyphens
         ("//a.b:8080:bob:hunter2pw", "hunter2pw"),  # labels of one character
         ("//proxy.xn--p1ai:8080:bob:hunter2pw", "hunter2pw"),  # a hyphen in the last label
+        # A host name and a port of one or two digits. Since 6 December the
+        # bare login pattern leaves so short a value alone, so this port
+        # stays; one of three digits or more is still lost, as below
+        ("proxy.example.org:80:bob:hunter2pw", "hunter2pw"),
     ],
 )
 def test_the_password_of_a_proxy_line_is_hashed_and_the_rest_of_the_line_kept(line, password):
@@ -790,9 +888,12 @@ def test_a_link_ends_where_the_next_one_begins(between):
 
 
 def test_a_parameter_value_that_runs_into_a_hash_is_left_alone():
-    # The bare login pattern hashed pw; name:SECRET is not a new 16 character token.
-    once = redact_text("https://d.example/l?auth=longusername:pw", KEY)
-    assert once == "https://d.example/l?auth=longusername:" + hash_secret("pw", KEY)
+    # The bare login pattern hashed pw1; name:SECRET is not a new 16 character token.
+    # (Until 6 December this was longusername:pw. A password of two characters
+    # is no longer hashed behind a bare login, and with three the name has to
+    # be shorter for name:pw1 to stay under 16 itself.)
+    once = redact_text("https://d.example/l?auth=bobbysmith:pw1", KEY)
+    assert once == "https://d.example/l?auth=bobbysmith:" + hash_secret("pw1", KEY)
     assert redact_text(once, KEY) == once
 
 
@@ -878,7 +979,7 @@ def test_every_line_of_a_long_list_of_logins_is_hashed():
         "https://dating.example.com/in?token=a1b2c3d4e5f6a7b8c9d0",
         f"WARNING_BANNER {SESSION_KEY}",
         # What one pattern leaves is what the next one reads
-        "https://d.example/l?auth=longusername:pw",
+        "https://d.example/l?auth=bobbysmith:pw1",
         "https://m.dating.example.com/autologin/?key=name:password1&x=1",
         "https://d.example/in?pass=hunter2hunter2hunter2&token=abcdefghijklmnopqrstuvwx",
         "bob@mail.example.com:https://d.example/in?token=abcdefghijklmnopqrstuvwx",
@@ -890,6 +991,16 @@ def test_every_line_of_a_long_list_of_logins_is_hashed():
         "first.last:12345:First:Last",  # the bare login pattern and the proxy line pattern both have a say
         "redis://:hunter2pw@db.example.org:6379/0",
         "ftp://bob:hun@ter2pw@files.example.org/x",
+        # Bare pairs that are left alone beside ones that are hashed (6 December)
+        "vip:1080p admin:hunter2 link:— user1:Passw0rd! жанр:драма vip:Secret99",
+        # Behind a pair that is left alone, in the same run, something another pattern hashes
+        "vip:bob@mail.example.com:hunter2",
+        "link:—:bob@mail.example.com:hunter2",
+        # The hash of a key gives the value it is in letters, digits and
+        # length, so each of these values is hashed whole, hash and all
+        f"title:x,{AWS_KEY_ID}",
+        f"ab:—{AWS_KEY_ID}",
+        f"{ADMINA_SPELLINGS[0]}:@x,{AWS_KEY_ID}",  # but not behind админа, where the @ decides
     ],
 )
 def test_redact_text_twice_is_redact_text_once(s):
@@ -1069,6 +1180,11 @@ def children_of(page: dict) -> list:
         # What comes after the first line of the node is kept
         ("Password", " = hunter2\nsecond line"),
         ("Password:", "hunter2\nsecond line"),
+        # A label that stands where a bare password would. Until 6 December
+        # the bare login pattern hashed the label itself, vip:SECRET{...}:,
+        # so nothing knew the next node for a password and it stayed in clear.
+        ("vip:Password:", " hunter2 ok"),  # left alone for its label word
+        ("чей:Пароль:", "hunter2"),  # and for having no ASCII letter or digit
     ],
 )
 def test_a_password_in_the_node_after_its_label_is_hashed(label, text):
@@ -1159,7 +1275,13 @@ def test_every_clear_stretch_of_the_first_token_after_a_label_is_hashed():
 
 @pytest.mark.parametrize(
     "token,clear",
-    [("pa:ss", "pa"), ("bob@mail.example.com:hunter2", "bob@mail")],
+    [
+        ("pa:ss", "pa"),
+        ("bob@mail.example.com:hunter2", "bob@mail"),
+        # A pair the bare login pattern leaves alone is still the token after a label
+        ("vip:1080p", "1080p"),
+        ("link:—", "link"),
+    ],
 )
 def test_no_part_of_the_first_token_after_a_label_stays_in_clear(token, clear):
     out = children_of(redact_page(split_page("Password:", token + " rest stays"), KEY))[1]
@@ -1178,6 +1300,16 @@ def test_no_part_of_the_first_token_after_a_label_stays_in_clear(token, clear):
         ("user:pass", ": hunter2"),
         ("https://x.example/a?token=abcdefghijklmnopqrstuvwxпароль:", "hunter2"),
         ("Password:", "pa:ss,more:stuff"),
+        # Pairs the bare login pattern leaves alone since 6 December
+        ("Password:", "vip:1080p admin:hunter2"),
+        ("vip:пароль:", "hunter2 vip:1080p"),
+        ("link:—", "admin:hunter2"),
+        ("vip:", "1080p admin:hunter2"),  # the pair itself split over two nodes
+        ("admin:hu", "nter2 root:toor"),  # and a password cut in two by a tag
+        # Hashing the first token after a label uncovers something behind it
+        # (the review of 6 December). Before, only a second redaction found it.
+        ("Password:", "Пароль: SECRET{pwd:t"),  # pwd:t, once the SECRET{ that hid it is hashed
+        ("логин:пароль:", "8 4111111111111111"),  # the card number, once the 8 in front is hashed
     ],
 )
 def test_a_label_node_gives_the_same_page_from_a_stored_copy_and_a_fresh_fetch(first, second):
@@ -1310,6 +1442,66 @@ def test_a_scheme_after_a_label_is_left_alone(s):
     # Hashed, the link became label:SECRET{...}://site and no URL rule and no
     # extractor could see it.
     assert redact_text(s, KEY) == s
+
+
+# --- a bare pair that is ordinary text (6 December) ----------------------------------
+#
+# The bare login pattern matches any word, a colon and what follows. Counted
+# over the 4 November backup, 104,017 hashes came from it and nearly all were
+# ordinary text: the page that showed it had an emoji hashed as the password
+# of the last word of a sentence. The pattern is as it was. The function that
+# hashes its matches now leaves one alone when the password side has fewer
+# than three ASCII letters and digits, or when the login is a label word and
+# the password is the kind that word was found with.
+#
+# What must still be hashed is in the rows of
+# test_the_password_of_a_login_and_password_pair_is_hashed.
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        # Fewer than three ASCII letters and digits after the colon
+        "нажми сюда:✔️ готово",  # the shape of the page that showed it, in made-up words
+        "link:— and link:- and rating:★★★★",
+        "link:--- rating:***** price:$$$",  # ASCII, and still not a letter or a digit
+        "name:___ link:__-__",  # an underscore is neither
+        "жанр:драма имя:Анна",  # a word in another script
+        "город:Москва-2",  # with a digit in it
+        "ab:x1 olga:Ключ12",  # two ASCII letters or digits, the most that are left alone
+        "темп:30\u212a",  # the Kelvin sign looks like the letter K and is not it
+        "цена:\uff11\uff12\uff13р",  # 123 in fullwidth digits, which are not ASCII digits
+        # The cost: a real password with so few is left in clear as well,
+        # whatever the login. One this short, one in another script, and one
+        # made of symbols only
+        "sa:sa",
+        "admin:йцукен",
+        "root:!@#$%^&*",
+        # A label word, and a value of the kind it was found with. Every value
+        # here has three or more ASCII letters and digits, so it is the word
+        # that spares it: 1080p is too short to look like a password, Episode
+        # has no digit and 18-25лет has no ASCII letter
+        "vip:1080p title:Episode возраст:18-25лет",
+        "VIP:1080p Title:Episode ВОЗРАСТ:18-25лет",  # in any case
+        # админа in front of a Telegram name, which may be long and have digits
+        *[f"{spelling}:@nickname1" for spelling in ADMINA_SPELLINGS],
+        *[f"{spelling.upper()}:@nickname1" for spelling in ADMINA_SPELLINGS],
+        # The cost: behind a login that is exactly a label word, a password with
+        # no digit or with no letter, and behind админа one that opens with @
+        "vip:hunter",
+        "title:Pass!word",
+        "vip:12345678 today",  # digits that end the text are read as a port and never matched
+        f"{ADMINA_SPELLINGS[0]}:@Qwerty123",
+    ],
+)
+def test_a_bare_pair_that_is_ordinary_text_is_left_alone(s):
+    # The pattern still matches every row; it is the function behind it that
+    # leaves the match alone. Without this line a row could pass because the
+    # pattern never saw it.
+    assert BARE_LOGIN_PASSWORD_PATTERN.search(s)
+    assert redact_text(s, KEY) == s
+    page = {"title": s, "description": s, "content": [{"tag": "p", "children": [s]}]}
+    assert redact_page(page, KEY) == page
 
 
 # --- the bare login pattern reads each run once (22 November) ------------------------
@@ -1485,10 +1677,23 @@ LONG_RUNS = {
     "a url login and a password of @ signs": "a://b:" + "x@" * 30000,
     "url logins with no user": "a://:x" * 10000,
     "short parameters": "#a=" * 20000,
+    # The bare login pattern's matches, which are looked at one by one since
+    # 6 December: many short ones, and one as long as the page
+    "bare pairs that are left alone": "link:- vip:1080p " * 3800,
+    "bare pairs of two characters": "a:b " * 16000,
+    "bare pairs that are hashed": "ab:x12 " * 9000,
+    "a bare pair with a long value of dashes": "link:" + "-" * 64000,
+    "a bare pair with a long value behind a label word": "vip:" + "a" * 64000,
+    "a bare pair with a long value behind a label word, to hash": "vip:" + "a1" * 32000,
+    "a bare pair with a long value to hash": "ab:" + "a1" * 32000,
 }
 
 
 @pytest.mark.parametrize("text", LONG_RUNS.values(), ids=LONG_RUNS.keys())
 def test_redact_page_is_quick_on_a_node_that_is_one_long_run(text, laptop_seconds):
     page = {"content": [{"tag": "p", "children": [text, "next node"]}]}
+    assert laptop_seconds(lambda: redact_page(page, KEY)) < 1.0
+    # Right after a label the patterns are run over a node, its first token is
+    # hashed and they are run again (6 December), so a run takes longest there
+    page = {"content": [{"tag": "p", "children": ["Password:", text, "next node"]}]}
     assert laptop_seconds(lambda: redact_page(page, KEY)) < 1.0
