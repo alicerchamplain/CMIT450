@@ -267,6 +267,15 @@ def test_the_password_of_a_login_and_password_pair_is_hashed(s, password):
         ("pwd", ": "),
         ("пароль", ": "),
         ("Пароль", ":"),
+        # The three labels of a resold game account's hand-over card (6 December)
+        ("Пароль от PSN аккаунта", ": "),
+        ("пароль от psn аккаунта", " = "),
+        ("Пароль от почты", ": "),
+        ("ПАРОЛЬ ОТ ПОЧТЫ", "="),
+        ("Код Authentificator", ": "),  # as the card spells it
+        ("КОД AUTHENTICATOR", ":"),  # and as the word is spelled
+        ("Резервные коды", ": "),
+        ("РЕЗЕРВНЫЕ КОДЫ", "="),
     ],
 )
 def test_labelled_password_hashes_the_value_and_keeps_the_label(label, sep):
@@ -277,6 +286,28 @@ def test_labelled_password_hashes_the_value_and_keeps_the_label(label, sep):
 def test_labelled_password_only_hashes_to_the_next_whitespace():
     out = redact_text("password: hunter2 login: bob", KEY)
     assert out == "password: " + hash_secret("hunter2", KEY) + " login: bob"
+    # The card labels: a password is one token,
+    s = "Пароль от PSN аккаунта: Hunter22 Online_id - bob"
+    assert redact_text(s, KEY) == hashed(s, "Hunter22")
+    s = "Почта: someone@example.com\nПароль от почты: Hunter22\nOnline_id: bob"
+    assert redact_text(s, KEY) == hashed(s, "Hunter22")
+    # an authenticator key is one token, or groups of four with a space between,
+    s = "Код Authentificator: JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP then the codes"
+    assert redact_text(s, KEY) == hashed(s, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+    s = "Код Authentificator: jbsw y3dp ehpk 3pxp\nПодписка: нет"
+    assert redact_text(s, KEY) == hashed(s, "jbsw y3dp ehpk 3pxp")
+    s = "Код Authentificator: jbsw y3dp ehpk 3pxp0 и дальше"  # the last is no group of four
+    assert redact_text(s, KEY) == hashed(s, "jbsw y3dp ehpk")
+    # and backup codes are a list: each code is hashed by itself, behind a
+    # comma or alone on the next line, and the list ends at anything else
+    s = "Резервные коды: Ab12cd, Ef34gh,Ij56kl\n✅ Подписка: EA 1m"
+    assert redact_text(s, KEY) == hashed(s, "Ab12cd", "Ef34gh", "Ij56kl")
+    s = "Резервные коды: Ab12cd\nEf34gh\n  Ij56kl  \nMn78op и ещё\nQr90st"
+    assert redact_text(s, KEY) == hashed(s, "Ab12cd", "Ef34gh", "Ij56kl")
+    s = "Резервные коды: Ab12cd, Ef34gh more words, Ij56kl"
+    assert redact_text(s, KEY) == hashed(s, "Ab12cd", "Ef34gh")
+    s = "Резервные коды: Ab12cd, Ef34ghIj56klMn78 and abc, toolongforacode"  # 16 characters is no code, nor are 3
+    assert redact_text(s, KEY) == hashed(s, "Ab12cd")
 
 
 @pytest.mark.parametrize("label", ["пароль", "Пароль"])
@@ -326,6 +357,16 @@ def test_an_indented_label_on_a_later_line_has_the_password_under_it_hashed(inde
         "пароль- и логин",  # nothing right after the hyphen
         "Note: see below",
         "Пароль\n\nQwerty123",  # an empty line between: the label is a heading
+        # The card labels with no : or = behind them, or with nothing a secret is made of
+        'введите "Пароль от PSN аккаунта". Затем',
+        "Пароль от PSN аккаунта\nHunter22",
+        "Пароль от почты нужен для входа",
+        "Пароль от почтового ящика: Hunter22",  # another label: the general case is not decided yet
+        "Код Authentificator нужен для входа",
+        "Authentificator: JBSWY3DPEHPK3PXP",  # the app's name alone is no label
+        "Резервные коды нужны для входа",
+        "Резервные коды: — нет",
+        "Резервные копии: Ab12cd, Ef34gh",
         "4313b32b3805",  # ki06's armed placeholder: a pointer the classifier needs intact
         # No generic base64 rule: encoded pointers must survive.
         "aHR0cHM6Ly9leGFtcGxlLmNvbS9wYXRoL3RvL3Jlc291cmNl",
@@ -991,6 +1032,9 @@ def test_every_line_of_a_long_list_of_logins_is_hashed():
         "first.last:12345:First:Last",  # the bare login pattern and the proxy line pattern both have a say
         "redis://:hunter2pw@db.example.org:6379/0",
         "ftp://bob:hun@ter2pw@files.example.org/x",
+        # The card labels (6 December): one token, groups of four, a list
+        "Пароль от PSN аккаунта: Hunter22\nПароль от почты: Hunter23\nКод Authentificator: jbsw y3dp ehpk 3pxp\nРезервные коды: Ab12cd, Ef34gh\nIj56kl",
+        "Резервные коды: SECRET, Ab12cd",  # the marker's own word is a code like any other
         # Bare pairs that are left alone beside ones that are hashed (6 December)
         "vip:1080p admin:hunter2 link:— user1:Passw0rd! жанр:драма vip:Secret99",
         # Behind a pair that is left alone, in the same run, something another pattern hashes

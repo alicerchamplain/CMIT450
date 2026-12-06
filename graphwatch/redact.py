@@ -67,6 +67,55 @@ NEWLINE_PASSWORD_PATTERN = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+# The secrets of a resold game account's hand-over card, one seller's template
+# (decided 6 December). The words between "пароль" and the colon keep the
+# labelled-password pattern above from seeing the first, and the other two
+# name no password at all. On the backup of 23 November 11 pages hold the
+# card, and every secret on them was in clear. The mail account's password
+# has its own label on the card and on 16 pages besides; any other password
+# with words before its colon is still not hashed.
+# \b                        : word boundary, so it does not start mid-word
+# (пароль от psn аккаунта   : group 1, the label: the account's password,
+#  |пароль от почты         : the password of its mail account,
+#  |код authenti(?:fi)?cator) : or the authenticator's key, as the card spells
+#                              the word and as it is spelled
+# ([^\S\n]{0,3}[:=][^\S\n]{0,3}) : group 2, the : or = on the label's own line,
+#                              three spaces at most on either side
+# (                         : group 3, the secret:
+#  [A-Za-z2-7]{4}(?:[^\S\n][A-Za-z2-7]{4})+(?!\S) : a key written in groups of four
+#                              base32 characters with a space between, two
+#                              groups or more, ending where a group ends,
+#  |\S+)                    : or one token, up to the next whitespace
+CARD_SECRET_PATTERN = re.compile(
+    r"\b(пароль от psn аккаунта|пароль от почты|код authenti(?:fi)?cator)([^\S\n]{0,3}[:=][^\S\n]{0,3})"
+    r"([A-Za-z2-7]{4}(?:[^\S\n][A-Za-z2-7]{4})+(?!\S)|\S+)",
+    re.IGNORECASE,
+)
+
+# One backup code of the card's list, or the hash of one that is stored already
+# SECRET\{[0-9a-f]{64}\}     : a code that is hashed already, left as it is
+# (?!SECRET\{)              : a marker cut short is not read as a code
+# [A-Za-z0-9]{4,12}         : 4 to 12 letters and digits (the card's have 5 or 6)
+# (?![A-Za-z0-9])           : and no more of them: a longer run is no code
+_BACKUP_CODE = r"(?:SECRET\{[0-9a-f]{64}\}|(?!SECRET\{)[A-Za-z0-9]{4,12}(?![A-Za-z0-9]))"
+BACKUP_CODE_PATTERN = re.compile(_BACKUP_CODE)
+
+# \b(резервные коды)        : group 1, the label, "backup codes"
+# ([^\S\n]{0,3}[:=][^\S\n]{0,3}) : group 2, the : or = on the label's own line
+# (CODE(?:SEP CODE)*)       : group 3, the list: a code, and more codes each
+#                             behind a separator, which is
+#   ,[^\S\n]{0,2}           : a comma and two spaces at most,
+#   |[^\S\n]{0,2}\n[^\S\n]{0,2}(?=CODE[^\S\n]{0,2}(?:\n|\Z))
+#                           : or a line end, when the code is alone on the
+#                             next line. The list ends at anything else, so
+#                             the text behind it is kept
+# Every repeat inside a separator is bounded
+BACKUP_CODES_PATTERN = re.compile(
+    r"\b(резервные коды)([^\S\n]{0,3}[:=][^\S\n]{0,3})"
+    rf"({_BACKUP_CODE}(?:(?:,[^\S\n]{{0,2}}|[^\S\n]{{0,2}}\n[^\S\n]{{0,2}}(?={_BACKUP_CODE}[^\S\n]{{0,2}}(?:\n|\Z))){_BACKUP_CODE})*)",
+    re.IGNORECASE,
+)
+
 # A login is a run of login chars (word chars, dot, plus, dash) with at least one letter in it,
 # right before a colon. It cannot start right after a word char, @, dot, slash, colon or hyphen;
 # this keeps it out of emails and URLs. The pattern reads each run once from its first char.
@@ -534,6 +583,16 @@ def redact_text(
             return m.group(0)
         return m.group(1) + m.group(2) + hash_secret(m.group(3), key)
 
+    def _hash_backup_codes(m: re.Match) -> str:
+        # Each code by itself, so that a list cut short in the description
+        # hashes the codes it shows as the whole list in the body does
+        def _hash_code(code: re.Match) -> str:
+            if code.group(0).startswith(MARKER):
+                return code.group(0)
+            return hash_secret(code.group(0), key)
+
+        return m.group(1) + m.group(2) + BACKUP_CODE_PATTERN.sub(_hash_code, m.group(3))
+
     def _hash_bare_login(m: re.Match) -> str:
         login, password = m.group(1), m.group(3)
         if password.startswith(MARKER):
@@ -633,6 +692,8 @@ def redact_text(
         s = LABELED_PASSWORD_PATTERN.sub(_hash_labelled, s)
         s = HYPHEN_PASSWORD_PATTERN.sub(_hash_labelled, s)
         s = NEWLINE_PASSWORD_PATTERN.sub(_hash_labelled, s)
+        s = CARD_SECRET_PATTERN.sub(_hash_labelled, s)
+        s = BACKUP_CODES_PATTERN.sub(_hash_backup_codes, s)
         s = EMAIL_AND_PASSWORD_PATTERN.sub(_hash_email_password, s)
         s = CREDIT_CARD_PATTERN.sub(_hash_card, s)
         # Before the bare login pattern, which reads proxy.site.com:8080 as a
